@@ -190,7 +190,7 @@ statement   = directive
             | assignment
             | expr_stmt ;
 
-directive   = [ ">" ] "set" "unit" IDENT IDENT ";" ;
+directive   = [ ">" ] IDENT*;
 assignment  = IDENT "=" expr ";" ;
 expr_stmt   = expr ";" ;
 
