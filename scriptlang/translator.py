@@ -54,6 +54,10 @@ import parser as ps
 import tokenizer as tk
 import translator_helpers as th
 
+# so callers can catch everything translate() raises from one place
+ParseError = ps.ParseError
+LexerError = tk.LexerError
+
 
 class TranslateError(Exception):
     def __init__(self, msg, line=None):
