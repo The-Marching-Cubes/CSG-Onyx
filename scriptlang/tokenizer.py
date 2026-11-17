@@ -2,7 +2,7 @@ import regex as re
 
 tokens = [
     # Ignore whitespace and comments
-    ("_ws",r"[ \t\n]+")
+    ("_ws",r"[ \t\r\n]+")
     ,("_block comment",r"#>(?:(?!<#)[\s\S])*(<#|\Z)")
     ,("_line comment",r"#[^\r\n]*")
 
@@ -39,7 +39,17 @@ def getlinecol(s:str,p):
     return (line,col)
 
 class LexerError(Exception):
-    pass
+    def __init__(self, msg, pos):
+        super().__init__(msg, pos)
+        self.msg = msg
+        self.pos = pos
+        self.line = None
+        self.col = None
+
+    def __str__(self):
+        if self.line is None:
+            return self.msg
+        return f"line {self.line}, col {self.col}: {self.msg}"
 
 def tokenize(s:str):
     p = 0
@@ -53,7 +63,7 @@ def tokenize(s:str):
                 break
         else:
             # No token found at position.
-            raise LexerError("TK","No token found",p)
+            raise LexerError(f"unexpected character {s[p]!r}", p)
 
 
 

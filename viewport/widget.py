@@ -69,6 +69,15 @@ class ViewportWidget(QRenderWidget):
         self.camera.reset()
         self.request_draw()
 
+    def frame(self, center, radius) -> None:
+        """Zoom to fit a bounding sphere. Reset View comes back to this too."""
+        self.camera.frame(center, radius)
+        self.request_draw()
+
+    def set_home(self, center, radius) -> None:
+        """Change what Reset View goes back to without moving the camera."""
+        self.camera.set_home(center, radius)
+
     def set_grid_visible(self, visible: bool) -> None:
         self.show_grid = visible
         self.request_draw()

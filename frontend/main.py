@@ -1,10 +1,12 @@
 import sys
 from pathlib import Path
 import re
+import traceback
 
 from PySide6.QtCore import (
    Qt,
    QSize,
+   QTimer,
 )
 from PySide6.QtGui import (
     QAction,
@@ -37,8 +39,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "scriptlang"))
 
-from scriptlang.parser import parse
+from translator import translate, BUILTINS, TranslateError, ParseError, LexerError
 from viewport import ViewportWidget
+
+EXAMPLE_SCRIPT = """# Example: rounded cube with three holes through it
+> set unit length mm;
+
+body = intersect(cube(10), sphere(13.5));
+hole = cylinder(5.5, 20);
+hole_x = apply(rotate({0, pi() / 2, 0}), hole);
+hole_y = apply(rotate({pi() / 2, 0, 0}), hole);
+
+subtract(body, hole, hole_x, hole_y);
+"""
 
 
 class LineNumberArea(QWidget):
@@ -217,13 +230,8 @@ class ScriptHighlighter(QSyntaxHighlighter):
         ))
 
 
-        # As translation matures, this should be read from it instead
-        self.commands = {
-            "cube", "sphere", "union", "intersect",
-            "difference", "translate", "rotate",
-            "scale", "transform", "show", "hide",
-            "apply", "sqrt", "pi"
-        }
+        # every function the translator knows about
+        self.commands = set(BUILTINS) | {"show", "hide"}
 
         # Formats
         f_command =     make_format("#4FC1FF",bold=True)
@@ -306,7 +314,16 @@ class MainWindow(QMainWindow):
         self.create_menus()
         self.apply_theme()
 
-        self.statusBar().showMessage("Ready")
+        # re-run the script a moment after typing stops
+        self.auto_run = True
+        self.run_timer = QTimer(self)
+        self.run_timer.setSingleShot(True)
+        self.run_timer.setInterval(400)
+        self.run_timer.timeout.connect(self.run_script)
+        self.editor.textChanged.connect(self.schedule_run)
+
+        self.framed_bounds = None
+        self.run_script()
 
     def create_editor(self):
         self.editor = CodeEditor()
@@ -321,7 +338,7 @@ class MainWindow(QMainWindow):
             self.editor.document()
         )
 
-        self.editor.setPlainText("cube(10);")
+        self.editor.setPlainText(EXAMPLE_SCRIPT)
 
     def create_viewport(self):
         # WebGPU raymarched view of the model's SDF.
@@ -333,13 +350,14 @@ class MainWindow(QMainWindow):
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText(
-            "Parser output and errors will appear here..."
+            "Script output and errors will appear here..."
         )
 
         self.output.setMaximumBlockCount(1000)
 
     def create_layout(self):
         run_button = QPushButton("Run")
+        run_button.setToolTip("Run script (F5)")
         run_button.clicked.connect(self.run_script)
 
         save_button = QPushButton("Save")
@@ -416,8 +434,14 @@ class MainWindow(QMainWindow):
         redo_action.setShortcut(QKeySequence.StandardKey.Redo)
         redo_action.triggered.connect(self.editor.redo)
 
+        run_action = QAction("Run", self)
+        run_action.setShortcuts([QKeySequence("F5"), QKeySequence("Ctrl+Return")])
+        run_action.triggered.connect(self.run_script)
+
         edit_menu.addAction(undo_action)
         edit_menu.addAction(redo_action)
+        edit_menu.addSeparator()
+        edit_menu.addAction(run_action)
 
         # View menu
         view_menu = self.menuBar().addMenu("View")
@@ -440,10 +464,17 @@ class MainWindow(QMainWindow):
         grid_action.setChecked(True)
         grid_action.triggered.connect(self.viewport.set_grid_visible)
 
+        auto_run_action = QAction("Auto Run While Typing", self)
+        auto_run_action.setCheckable(True)
+        auto_run_action.setChecked(True)
+        auto_run_action.triggered.connect(self.set_auto_run)
+
         view_menu.addAction(reset_view_action)
         view_menu.addAction(grid_action)
+        view_menu.addAction(auto_run_action)
 
     def new_script(self):
+        self.framed_bounds = None
         self.editor.clear()
         self.current_file = None
         self.statusBar().showMessage("New script")
@@ -459,7 +490,9 @@ class MainWindow(QMainWindow):
         if filename:
             try:
                 with open(filename, "r", encoding="utf-8") as file:
-                    self.editor.setPlainText(file.read())
+                    text = file.read()
+                self.framed_bounds = None
+                self.editor.setPlainText(text)
 
                 self.current_file = filename
                 self.statusBar().showMessage(
@@ -503,28 +536,66 @@ class MainWindow(QMainWindow):
                 self, "Save Error", str(error)
             )
 
+    def schedule_run(self):
+        if self.auto_run:
+            self.run_timer.start()
+
+    def set_auto_run(self, enabled):
+        self.auto_run = enabled
+        if not enabled:
+            self.run_timer.stop()
+
     def run_script(self):
+        self.run_timer.stop()
         source_code = self.editor.toPlainText()
 
         try:
-            result = parse(source_code)
-
+            result = translate(source_code)
+        except (ParseError, LexerError, TranslateError) as error:
+            self.output.setPlainText(f"Error: {error}")
+            self.statusBar().showMessage("Script has errors, viewport shows the last good run")
+            return
+        except Exception:
+            # a bug in the translator, show it instead of crashing the app
             self.output.setPlainText(
-                "Parsing successful!\n\n" + str(result)
+                "Internal error in the translator:\n\n" + traceback.format_exc()
             )
+            self.statusBar().showMessage("Internal error")
+            return
 
-            self.statusBar().showMessage(
-                "Parsing completed successfully"
-            )
-
-        except Exception as error:
+        shader_error = self.viewport.set_sdf(result.wgsl)
+        if shader_error:
             self.output.setPlainText(
-                "Error while parsing:\n\n" + str(error)
+                "Internal error, the generated WGSL didn't compile:\n\n"
+                + shader_error + "\n\n" + result.wgsl
             )
+            self.statusBar().showMessage("Internal error")
+            return
 
-            self.statusBar().showMessage(
-                "Parsing failed"
-            )
+        self.update_framing(result.bounds)
+
+        plural = "" if result.shown == 1 else "s"
+        self.output.setPlainText(
+            f"OK, showing {result.shown} solid{plural}.\n\n"
+            "Generated WGSL:\n" + result.wgsl
+        )
+        self.statusBar().showMessage(f"Showing {result.shown} solid{plural}")
+
+    def update_framing(self, bounds):
+        """Zoom to fit the model on the first run, or when its size/place changes a lot."""
+        if bounds is None:
+            return
+        center, radius = bounds
+        old = self.framed_bounds
+        if old is not None:
+            old_center, old_radius = old
+            moved = sum((a - b) ** 2 for a, b in zip(center, old_center)) ** 0.5
+            if 0.5 < radius / old_radius < 2 and moved < old_radius:
+                # small edit, leave the camera where the user put it
+                self.viewport.set_home(center, radius)
+                return
+        self.framed_bounds = bounds
+        self.viewport.frame(center, radius)
 
     def apply_theme(self):
         self.setStyleSheet("""

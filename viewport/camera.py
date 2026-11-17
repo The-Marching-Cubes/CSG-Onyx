@@ -35,7 +35,7 @@ def _normalize(a: Vec3) -> Vec3:
 
 class OrbitCamera:
     PITCH_LIMIT = math.radians(89.0)
-    MIN_DISTANCE = 1e-3
+    MIN_DISTANCE = 1e-4
     MAX_DISTANCE = 1e5
 
     # Default ("home") view
@@ -46,13 +46,28 @@ class OrbitCamera:
 
     def __init__(self, fov_deg: float = 45.0):
         self.fov = math.radians(fov_deg)
+        self.home_target = self.HOME_TARGET
+        self.home_distance = self.HOME_DISTANCE
         self.reset()
 
     def reset(self) -> None:
-        self.target = self.HOME_TARGET
+        self.target = self.home_target
         self.yaw = self.HOME_YAW
         self.pitch = self.HOME_PITCH
-        self.distance = self.HOME_DISTANCE
+        self.distance = self.home_distance
+
+    def set_home(self, center: Vec3, radius: float) -> None:
+        """Make the home view fit a bounding sphere (doesn't move the camera)."""
+        radius = max(radius, 1e-4)
+        self.home_target = tuple(center)
+        # distance where a sphere of this radius just fits the vertical fov, plus margin
+        self.home_distance = min(radius / math.sin(self.fov / 2) * 1.15, self.MAX_DISTANCE)
+
+    def frame(self, center: Vec3, radius: float) -> None:
+        """Zoom to fit a bounding sphere, keeping the current angle."""
+        self.set_home(center, radius)
+        self.target = self.home_target
+        self.distance = self.home_distance
 
     # ---- derived vectors ------------------------------------------------
 
