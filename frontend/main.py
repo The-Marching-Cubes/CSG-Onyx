@@ -190,66 +190,103 @@ class CodeEditor(QPlainTextEdit):
 
         super().keyPressEvent(event)
 
+import scriptlang.tokenizer as tokenizer
+
+def make_format(color, italic=False, bold=False):
+    format = QTextCharFormat()
+    format.setForeground(QColor(color))
+    format.setFontItalic(italic)
+    if bold:
+        format.setFontWeight(QFont.Weight.Bold)
+    return format
 
 class ScriptHighlighter(QSyntaxHighlighter):
     """Basic syntax highlighting for CSG:Onyx scripts."""
 
+    IN_BLOCK_COMMENT = 1
+    BLOCK_COMMENT = "_block comment"
+
     def __init__(self, document):
         super().__init__(document)
 
-        self.rules = []
+        tokens = tokenizer.tokens
+        self.names = [name for name, _ in tokens]
+        self.master = re.compile("|".join(
+            f"(?P<t{i}>{pattern})" for i, (_, pattern) in enumerate(tokens)
+        ))
 
-        # CSG commands and common functions
-        command_format = QTextCharFormat()
-        command_format.setForeground(QColor("#61AFEF"))
-        command_format.setFontWeight(QFont.Weight.Bold)
 
-        commands = [
+        # As translation matures, this should be read from it instead
+        self.commands = {
             "cube", "sphere", "union", "intersect",
             "difference", "translate", "rotate",
             "scale", "transform", "show", "hide",
             "apply", "sqrt", "pi"
-        ]
+        }
 
-        for command in commands:
-            self.rules.append(
-                (rf"\b{command}\b", command_format)
-            )
+        # Formats
+        f_command =     make_format("#4FC1FF",bold=True)
+        f_comment =     make_format("#7F848E",italic=True)
+        f_operator =    make_format("#CCCCCC")
+        f_parenth =     make_format("#FFD700")
+        f_bracket =     make_format("#36BD9B")
+        f_id =          make_format("#9CDCFE")
+        f_number =      make_format("#B5CEA8")
+        f_error =       make_format("#FF5555",bold=True)
 
-        # Numbers
-        number_format = QTextCharFormat()
-        number_format.setForeground(QColor("#D19A66"))
+        self.formats = {
+            "_block comment":   f_comment,
+            "_line comment":    f_comment,
+            "number":           f_number,
+            "id":               f_id,
+            **{op:f_operator for op in ["+","-","*","/","^","%","=",";",","]},
+            **{p :f_parenth for p in ["(",")"]},
+            **{b :f_bracket for b in ["{","}"]},
+        }
+        self.command_format = f_command
+        self.error_format = f_error
 
-        self.rules.append(
-            (r"\b\d+(\.\d+)?\b", number_format)
-        )
+    def _format_for(self, name, lexeme):
+        if name == "id" and lexeme in self.commands:
+            return self.command_format
+        return self.formats.get(name)
 
-        # Strings
-        string_format = QTextCharFormat()
-        string_format.setForeground(QColor("#98C379"))
-
-        self.rules.append(
-            (r'"[^"]*"', string_format)
-        )
-
-        # Comments
-        comment_format = QTextCharFormat()
-        comment_format.setForeground(QColor("#7F848E"))
-        comment_format.setFontItalic(True)
-
-        self.rules.append(
-            (r"#.*", comment_format)
-        )
-
+    
     def highlightBlock(self, text):
-        for pattern, formatting in self.rules:
-            for match in re.finditer(pattern, text):
-                self.setFormat(
-                    match.start(),
-                    match.end() - match.start(),
-                    formatting
-                )
+        self.setCurrentBlockState(0)
+        pos = 0
 
+        # Continue a block comment from the previous line
+        if self.previousBlockState() == self.IN_BLOCK_COMMENT:
+            comment_fmt = self.formats[self.BLOCK_COMMENT]
+            end = text.find("<#")
+            if end == -1:
+                self.setFormat(0, len(text), comment_fmt)
+                self.setCurrentBlockState(self.IN_BLOCK_COMMENT)
+                return
+            pos = end + 2
+            self.setFormat(0, pos, comment_fmt)
+
+        while pos < len(text):
+            m = self.master.match(text, pos)
+
+            if m is None or m.end() == pos:
+                # Character no token matches
+                self.setFormat(pos, 1, self.error_format)
+                pos += 1
+                continue
+
+            name = self.names[int(m.lastgroup[1:])]
+            lexeme = m.group()
+
+            fmt = self._format_for(name, lexeme)
+            if fmt is not None:
+                self.setFormat(pos, len(lexeme), fmt)
+
+            if name == self.BLOCK_COMMENT and not lexeme.endswith("<#"):
+                self.setCurrentBlockState(self.IN_BLOCK_COMMENT)
+
+            pos = m.end()
 
 class MainWindow(QMainWindow):
 
