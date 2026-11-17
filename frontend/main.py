@@ -38,6 +38,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "scriptlang"))
 
 from scriptlang.parser import parse
+from viewport import ViewportWidget
 
 
 class LineNumberArea(QWidget):
@@ -323,14 +324,10 @@ class MainWindow(QMainWindow):
         self.editor.setPlainText("cube(10);")
 
     def create_viewport(self):
-        self.viewport = QLabel(
-            "3D VIEWPORT\n\n"
-            "Your 3D model will appear here"
-        )
-
-        self.viewport.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
+        # WebGPU raymarched view of the model's SDF.
+        # Left drag: orbit, right/middle drag: pan, wheel: zoom, Home: reset.
+        self.viewport = ViewportWidget()
+        self.viewport.setMinimumSize(200, 200)
 
     def create_output(self):
         self.output = QPlainTextEdit()
@@ -348,10 +345,14 @@ class MainWindow(QMainWindow):
         save_button = QPushButton("Save")
         save_button.clicked.connect(self.save_script)
 
+        reset_view_button = QPushButton("Reset View")
+        reset_view_button.clicked.connect(self.viewport.reset_view)
+
         toolbar = QHBoxLayout()
         toolbar.addWidget(run_button)
         toolbar.addWidget(save_button)
         toolbar.addStretch()
+        toolbar.addWidget(reset_view_button)
 
         top_splitter = QSplitter(
             Qt.Orientation.Horizontal
@@ -429,6 +430,18 @@ class MainWindow(QMainWindow):
         )
 
         view_menu.addAction(output_action)
+        view_menu.addSeparator()
+
+        reset_view_action = QAction("Reset View", self)
+        reset_view_action.triggered.connect(self.viewport.reset_view)
+
+        grid_action = QAction("Show Grid and Axes", self)
+        grid_action.setCheckable(True)
+        grid_action.setChecked(True)
+        grid_action.triggered.connect(self.viewport.set_grid_visible)
+
+        view_menu.addAction(reset_view_action)
+        view_menu.addAction(grid_action)
 
     def new_script(self):
         self.editor.clear()
