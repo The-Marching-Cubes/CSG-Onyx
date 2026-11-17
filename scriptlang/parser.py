@@ -1,7 +1,17 @@
 import tokenizer as tk
 
 class ParseError(Exception):
-    pass
+    def __init__(self, msg, pos):
+        super().__init__(msg, pos)
+        self.msg = msg
+        self.pos = pos
+        self.line = None
+        self.col = None
+
+    def __str__(self):
+        if self.line is None:
+            return self.msg
+        return f"line {self.line}, col {self.col}: {self.msg}"
 
 # LL parser
 # Take CSCE A331 for more information
@@ -11,6 +21,7 @@ class Parser:
         self.buf = []
         self.end = len(text)
         self.i = 0
+        self.positions = []     # start offset of each statement
 
     # utilities
     def peek(self, k=0):
@@ -40,6 +51,7 @@ class Parser:
     def program(self):
         out = []
         while not self.at("eof"):
+            self.positions.append(self.peek()[1])
             out.append(self.statement())
         return out
 
@@ -135,8 +147,22 @@ class Parser:
         return items
 
 
+def parse_with_positions(text):
+    """Parse a script. Returns (statements, start offset of each statement).
+
+    Lexer and parse errors get .line and .col filled in so they print as
+    "line 3, col 7: expected ';', got 'eof'".
+    """
+    p = Parser(text)
+    try:
+        return p.program(), p.positions
+    except (ParseError, tk.LexerError) as error:
+        error.line, error.col = tk.getlinecol(text, error.pos)
+        raise
+
+
 def parse(text):
-    return Parser(text).program()
+    return parse_with_positions(text)[0]
 
 s0 = """
 # Example script:
@@ -196,7 +222,7 @@ expr_stmt   = expr ";" ;
 
 expr        = additive ;
 additive    = term { ( "+" | "-" ) term } ;
-term        = unary { ( "*" | "/" ) unary } ;
+term        = unary { ( "*" | "/" | "%" ) unary } ;
 unary       = [ "-" | "+" ] power ;
 power       = primary [ "^" unary ] ;      (* right associative *)
 

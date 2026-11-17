@@ -6,7 +6,7 @@ def substitute(string:str,args:list,units:dict):
     t = Template(string)
 
     arg_replacements = {f"in_{i}":value for i,value in enumerate(args)}
-    unit_replacements = {f"unit_{dim}" : unitconversions[dim][unit] for dim, unit in units}
+    unit_replacements = {f"unit_{dim}" : unitconversions[dim][unit] for dim, unit in units.items()}
 
     return t.substitute({**arg_replacements,**unit_replacements}) 
 
@@ -56,15 +56,15 @@ d_basic = {
                        "max(${in_0},${in_1})"),
 
     "subtract"          : ((("D","D"),"D"),
-                       "max(${in_0},-${in_1})"),
+                       "max(${in_0},-(${in_1}))"),
 
     "smooth_union"      : ((("D","D","F"),"D"),
-                       "(abs((${in_0})-(${in_1}))>=(${in_2})?min(${in_0},${in_1}):.5*((${in_0})+(${in_1})-2.*(${in_2})+sqrt(2.*(${in_2})*(${in_2})-((${in_0})-(${in_1}))*((${in_0})-(${in_1})))))"),
+                       "select(.5*((${in_0})+(${in_1})-2.*(${in_2})+sqrt(max(2.*(${in_2})*(${in_2})-((${in_0})-(${in_1}))*((${in_0})-(${in_1})),0.))),min(${in_0},${in_1}),abs((${in_0})-(${in_1}))>=(${in_2}))"),
 
     "smooth_intersect"  : ((("D","D","F"),"D"),
-                       "(abs((${in_0})-(${in_1}))>=(${in_2})?max(${in_0},${in_1}):.5*((${in_0})+(${in_1})+2.*(${in_2})-sqrt(2.*(${in_2})*(${in_2})-((${in_0})-(${in_1}))*((${in_0})-(${in_1})))))"),
+                       "select(.5*((${in_0})+(${in_1})+2.*(${in_2})-sqrt(max(2.*(${in_2})*(${in_2})-((${in_0})-(${in_1}))*((${in_0})-(${in_1})),0.))),max(${in_0},${in_1}),abs((${in_0})-(${in_1}))>=(${in_2}))"),
 
-    "invert"            : ((("D"),"D"),
+    "invert"            : ((("D",),"D"),
                        "(-${in_0})"),
 
     "expand"            : ((("D","F"),"D"),
@@ -88,19 +88,19 @@ f_binops = {
                "((${in_0})/(${in_1}))"),
 
     "%"     : ((("F","F"),"F"),
-               "mod(${in_0},${in_1})"),
+               "((${in_0})-(${in_1})*floor((${in_0})/(${in_1})))"),
 
     "^"     : ((("F","F"),"F"),
-               "pow(${in_0},${in_1}"),
+               "pow(${in_0},${in_1})"),
 }
 
 # Floating-point [F → F]
 f_unops = {
-    "+"     : ((("F"),"F"),
-               "+(${in_0})"),
+    "+"     : ((("F",),"F"),
+               "(${in_0})"),
 
-    "-"     : ((("F"),"F"),
-               "-(${in_0})"),
+    "-"     : ((("F",),"F"),
+               "(-(${in_0}))"),
 
 }
 
@@ -114,18 +114,18 @@ f_funcs = {
     "rho"   : (((),"F"),
                 "(1.3247179572)"),
 
-    "abs"   : ((("F"),"F"),
+    "abs"   : ((("F",),"F"),
                 "abs(${in_0})"),
-    "sign"  : ((("F"),"F"),
+    "sign"  : ((("F",),"F"),
                 "sign(${in_0})"),
-    "sqrt"  : ((("F"),"F"),
+    "sqrt"  : ((("F",),"F"),
                 "sqrt(${in_0})"),
-    "cbrt"  : ((("F"),"F"),
-                "sqrt(${in_0})"),
-    "log2"  : ((("F"),"F"),
+    "cbrt"  : ((("F",),"F"),
+                "(sign(${in_0})*pow(abs(${in_0}),1./3.))"),
+    "log2"  : ((("F",),"F"),
                 "log2(${in_0})"),
     "log"   : ((("F","F"),"F"),
-                "log(${in_0},${in_1})"),
+                "(log(${in_0})/log(${in_1}))"),
     
 }
 
@@ -152,17 +152,26 @@ def update_references(node:tuple,context:dict):
         case _:
             pass
 
+class UndefinedVariable(Exception):
+    def __init__(self, name, line_index):
+        super().__init__(f"unknown variable {name!r}")
+        self.name = name
+        self.line_index = line_index
+
 def add_references(ast:list):
     ast_out = {}
 
     context = {}
     for i,line in enumerate(ast):
-        match line[0]:
-            case "directive":
-                ast_out[i]=line
-            case "assign":
-                ast_out[i] = ("expr",update_references(line[2],context))
-                context[line[1]] = i
-            case _:
-                ast_out[i] = update_references(line,context)
+        try:
+            match line[0]:
+                case "directive":
+                    ast_out[i]=line
+                case "assign":
+                    ast_out[i] = ("expr",update_references(line[2],context))
+                    context[line[1]] = i
+                case _:
+                    ast_out[i] = update_references(line,context)
+        except KeyError as missing:
+            raise UndefinedVariable(missing.args[0], i) from None
     return ast_out
