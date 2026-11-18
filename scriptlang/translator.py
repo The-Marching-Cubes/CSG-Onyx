@@ -1,60 +1,76 @@
 """Turns an Onyx script into WGSL for the viewport.
 
     result = translate(source)
-    result.wgsl     # defines fn map(p: vec3f) -> f32, give it to ViewportWidget.set_sdf
-    result.bounds   # (center, radius) bounding sphere of what's shown, or None
-    result.shown    # how many solids are drawn
+    result.wgsl       # defines fn map(p: vec3f) -> f32, give it to ViewportWidget.set_sdf
+    result.bounds     # (center, radius) around the finite shown solids, or None
+    result.unbounded  # True if a shown solid has no bounding sphere (plane, repeat, ...)
+    result.shown      # how many solids are drawn
 
-Pipeline: parse -> add_references (SSA, each line refers to earlier lines by
-index) -> evaluate each line in order. Numbers, vectors and transforms are
-worked out here in Python. Solids become WGSL functions, one per solid, that
-call the functions of the solids they're built from.
+Pipeline: parse -> add_references (SSA) -> evaluate each line in order.
+Numbers, vectors and transforms are worked out in Python when their inputs are
+known. Values that come from sample() or normal() are only known on the GPU;
+anything computed from them becomes a WGSL function too. Solids become WGSL
+functions that call the functions of the solids they are built from.
 
 Language reference
 ------------------
 Values: numbers, vectors {x, y, z}, solids, transforms.
-Math: + - * / % ^, works on numbers and vectors (vectors are per component).
+Math: + - * / % ^ on numbers and vectors (vectors are per component).
 
 Directives (apply to the lines after them):
     > set unit length cm;      m (default), cm, mm, km, in, ft, yd, mi, mil, ...
-    > set unit angle deg;      rad (default), deg, mrad, arcmin, arcsec, ...
+    > set unit angle deg;      rad (default), deg, mrad, arcmin, arcsec, grad, turn
 
-Primitives, all centered on the origin, Z is up. Sizes are radii/half sizes,
-so cube(1) goes from -1 to 1:
-    sphere(r)
-    cube(r)
-    box({x, y, z})             half size along each axis
-    cylinder(r, h)             along Z, from -h to h
-    torus(R, r)                around Z, ring radius R, tube radius r
+Primitives, centered on the origin, Z up, half sizes (cube(1) spans -1..1):
+    sphere(r)  cube(r)  box({x, y, z})  cylinder(r, h)  torus(R, r)
+    capsule(a, b, r)
+    plane(normal, offset)      unbounded; solid on the side away from normal
 
-Booleans:
-    union(a, b, ...)           intersect(a, b, ...)        subtract(a, b, ...)
-    smooth_union(a, b, k)      smooth_intersect(a, b, k)   smooth_subtract(a, b, k)
-    invert(a)                  expand(a, d)   (d < 0 shrinks)
+Booleans (two or more solids):
+    union(a, b, ...)   intersect(a, b, ...)   subtract(a, b, ...)
+    smooth_union(k, a, b, ...)   smooth_intersect(k, ...)   smooth_subtract(k, ...)
 
-Transforms:
-    translate({x, y, z})       rotate({x, y, z})   (about X, then Y, then Z)
-    scale(s) / scale({x, y, z})
-    transform(t1, t2, ...)     t1 is applied first
-    apply(t, solid)
+Solid operations:
+    invert(a)   expand(a, d)   shell(a, t)
+    extrude(a, h)              a's z = 0 slice, from -h to h
+    revolve(a, angle)          a's XZ profile (x >= 0) about Z, from +X counterclockwise
+    helix(a, pitch, h)         a's XZ profile swept along a helix about Z, z from -h to h;
+                               one tooth in |z| <= pitch/2, negative pitch = left-handed
+    helix_infinite(a, pitch)
+    
+Transforms (all of them are values; transform() joins them, first one first):
+    translate(v)   rotate({x, y, z})   scale(s or v)   reflect(normal)
+    twist(rate)                angle per length, about Z
+    mirror(normal)  repeat(period)  revolve_full()  extrude_infinite()
+    transform(t1, t2, ...)
+    apply(t, solid)            moved solid
+    apply(t, vector)           moved point (only point maps: not mirror,
+                               repeat, revolve, extrude_infinite)
+    apply(t, t2)               same as transform(t2, t)
 
-What gets drawn: every solid that isn't used to build another solid.
-show(a) draws a anyway, hide(a) never draws it.
+Measuring (results are known only on the GPU):
+    sample(solid, point)       signed distance, current length unit
+    normal(solid, point)       unit surface normal
 
-Number functions: pi() e() phi() rho() abs sign sqrt cbrt exp log log2
-floor ceil round min max pow sin cos tan asin acos atan atan2.
+What gets drawn: every solid that is not used to build another solid.
+Sampling does not count as use. show(a) draws a anyway, hide(a) never draws it.
+
+Number functions: pi() e() phi() rho() abs sign sqrt cbrt exp log log2 floor
+ceil round min max pow sin cos tan asin acos atan atan2.
+Vector functions: length distance dot cross normalize x y z.
 Trig takes and returns the current angle unit.
 """
 
 import difflib
 import math
+import re
 from dataclasses import dataclass
 
 import parser as ps
 import tokenizer as tk
 import translator_helpers as th
+from translator_helpers import wgsl_float
 
-# so callers can catch everything translate() raises from one place
 ParseError = ps.ParseError
 LexerError = tk.LexerError
 
@@ -74,30 +90,57 @@ class TranslateError(Exception):
 # ---- values -------------------------------------------------------------
 
 @dataclass(frozen=True)
+class Num:
+    value: float | None     # None: only known on the GPU
+    expr: str               # WGSL expression (a literal when value is known)
+
+
+@dataclass(frozen=True)
+class Vec:
+    value: tuple | None
+    expr: str
+
+
+@dataclass(frozen=True)
 class Solid:
-    fn: str          # name of the WGSL function for this solid
-    bounds: tuple    # ((cx, cy, cz), radius), or None if it's infinite
+    fn: str                 # name of the WGSL function for this solid
+    bounds: tuple | None    # ((cx, cy, cz), r) in base units; None = unbounded / unknown
+
+
+@dataclass(frozen=True)
+class Affine:
+    m: tuple                # world = m * local + t, base units
+    t: tuple
+    kmin: float
+    kmax: float
+
+
+@dataclass(frozen=True)
+class Warp:
+    name: str
+    op: th.TransformOp
+    vals: tuple             # Python values, None where only known on the GPU
+    exprs: tuple            # WGSL expressions
+    units: tuple            # units at the call site
 
 
 @dataclass(frozen=True)
 class Transform:
-    m: tuple         # 3x3 matrix rows, world = m * local + t
-    t: tuple
-    kmin: float      # smallest and largest stretch the matrix can do
-    kmax: float
+    segments: tuple         # first applied first
 
 
 @dataclass
 class Result:
     wgsl: str
     shown: int
-    bounds: tuple
+    bounds: tuple | None
+    unbounded: bool
 
 
 def type_name(v):
-    if isinstance(v, float):
+    if isinstance(v, Num):
         return "number"
-    if isinstance(v, tuple):
+    if isinstance(v, Vec):
         return "vector"
     if isinstance(v, Solid):
         return "solid"
@@ -106,97 +149,47 @@ def type_name(v):
     return "nothing"
 
 
-# ---- small vector/matrix helpers ----------------------------------------
-
-IDENTITY = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-
-
-def mat_mul(a, b):
-    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3))
-                 for i in range(3))
-
-
-def mat_vec(m, v):
-    return tuple(sum(m[i][k] * v[k] for k in range(3)) for i in range(3))
-
-
-def mat_inverse(m):
-    (a, b, c), (d, e, f), (g, h, i) = m
-    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-    inv = ((e * i - f * h, c * h - b * i, b * f - c * e),
-           (f * g - d * i, a * i - c * g, c * d - a * f),
-           (d * h - e * g, b * g - a * h, a * e - b * d))
-    return tuple(tuple(x / det for x in row) for row in inv)
-
-
-def rotation(ax, ay, az):
-    cx, sx = math.cos(ax), math.sin(ax)
-    cy, sy = math.cos(ay), math.sin(ay)
-    cz, sz = math.cos(az), math.sin(az)
-    rx = ((1, 0, 0), (0, cx, -sx), (0, sx, cx))
-    ry = ((cy, 0, sy), (0, 1, 0), (-sy, 0, cy))
-    rz = ((cz, -sz, 0), (sz, cz, 0), (0, 0, 1))
-    return mat_mul(rz, mat_mul(ry, rx))
-
-
-def merge_bounds(bounds):
-    """Smallest-ish sphere containing all the given spheres."""
-    bounds = [b for b in bounds if b is not None]
-    if not bounds:
-        return None
-    (c, r) = bounds[0]
-    for (c2, r2) in bounds[1:]:
-        d = math.dist(c, c2)
-        if d + r2 <= r:
-            continue
-        if d + r <= r2:
-            c, r = c2, r2
-            continue
-        new_r = (d + r + r2) / 2
-        k = (new_r - r) / d
-        c = tuple(c[i] + (c2[i] - c[i]) * k for i in range(3))
-        r = new_r
-    return (c, r)
-
-
-def wgsl_float(x):
-    if not math.isfinite(x) or abs(x) > 3.0e38:
-        raise ValueError(f"number out of range: {x}")
-    s = repr(float(x))
-    return s if ("." in s or "e" in s) else s + ".0"
-
-
 def wgsl_vec(v):
     return "vec3f(" + ", ".join(wgsl_float(x) for x in v) + ")"
 
 
 def wgsl_mat(m):
     # WGSL matrices are built column by column
-    cols = [m[r][c] for c in range(3) for r in range(3)]
-    return "mat3x3f(" + ", ".join(wgsl_float(x) for x in cols) + ")"
+    return "mat3x3f(" + ", ".join(wgsl_float(m[r][c]) for c in range(3) for r in range(3)) + ")"
 
 
-# Distance functions for the primitives, always included in the output.
-PRIMITIVES_WGSL = """
-fn onyx_sphere(p: vec3f, r: f32) -> f32 {
-    return length(p) - r;
-}
+def _kind(item):
+    return item if isinstance(item, str) else item[0]
 
-fn onyx_box(p: vec3f, b: vec3f) -> f32 {
-    let q = abs(p) - b;
-    return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
-}
 
-fn onyx_cylinder(p: vec3f, r: f32, h: f32) -> f32 {
-    let d = abs(vec2f(length(p.xy), p.z)) - vec2f(r, h);
-    return min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0)));
-}
+def expand_sig(sig, n):
+    """Spell out a signature with a trailing '*' for n arguments, or None."""
+    if sig and _kind(sig[-1]).endswith("*"):
+        fixed, rep = list(sig[:-1]), sig[-1]
+        if n < len(fixed):
+            return None
+        rep = rep[:-1] if isinstance(rep, str) else (rep[0][:-1], rep[1])
+        return fixed + [rep] * (n - len(fixed))
+    return list(sig) if len(sig) == n else None
 
-fn onyx_torus(p: vec3f, big_r: f32, r: f32) -> f32 {
-    let q = vec2f(length(p.xy) - big_r, p.z);
-    return length(q) - r;
-}
-"""
+
+def describe(kind):
+    word = {"N": "number", "V": "vector"}[kind.rstrip("*")]
+    return f"{word}, ..." if kind.endswith("*") else word
+
+
+def compose(segs, s):
+    """Append segment s, applied after segs; neighbouring affine segments merge."""
+    if segs and isinstance(segs[-1], Affine) and isinstance(s, Affine):
+        a = segs.pop()
+        m = th.mat_mul(s.m, a.m)
+        t = tuple(x + y for x, y in zip(th.mat_vec(s.m, a.t), s.t))
+        segs.append(Affine(m, t, a.kmin * s.kmin, a.kmax * s.kmax))
+    else:
+        segs.append(s)
+
+
+_VALUE_CALL = re.compile(r"^value_\d+\(\)$")
 
 
 # ---- the translator ------------------------------------------------------
@@ -205,10 +198,11 @@ class Translator:
     def __init__(self, source):
         self.source = source
         self.units = {"length": "m", "angle": "rad"}
-        self.functions = []      # WGSL source of each solid function
-        self.candidates = []     # solids that might get drawn, in order
-        self.consumed = set()    # fn names used to build other solids
-        self.forced = {}         # fn name -> True (show) / False (hide)
+        self.functions = []      # WGSL source of every solid and value function
+        self.needs = {}          # helper blocks, in first-use order
+        self.candidates = []
+        self.consumed = set()
+        self.forced = {}
         self.line = None
 
     # -- errors
@@ -216,15 +210,9 @@ class Translator:
     def error(self, msg):
         return TranslateError(msg, self.line)
 
-    # -- units
-
     @property
-    def length_scale(self):
-        return th.unitconversions["length"][self.units["length"]]
-
-    @property
-    def angle_scale(self):
-        return th.unitconversions["angle"][self.units["angle"]]
+    def u(self):
+        return th.scales(self.units)
 
     # -- entry point
 
@@ -244,7 +232,7 @@ class Translator:
                 self.directive(node[1:])
                 values[i] = None
                 continue
-            value = self.eval(node[1], values)
+            value = self.materialize(self.eval(node[1], values))
             values[i] = value
             if isinstance(value, Solid):
                 self.candidates.append(value)
@@ -265,12 +253,14 @@ class Translator:
             for solid in shown[1:]:
                 body = f"min({body}, {solid.fn}(p))"
         else:
-            body = "1e10"   # nothing to draw
+            body = "1e10"
         map_fn = f"fn map(p: vec3f) -> f32 {{\n    return {body};\n}}\n"
 
-        wgsl = PRIMITIVES_WGSL + "\n" + "\n".join(self.functions) + "\n" + map_fn
-        return Result(wgsl=wgsl, shown=len(shown),
-                      bounds=merge_bounds([s.bounds for s in shown]))
+        parts = [th.block(n) for n in self.needs] + self.functions + [map_fn]
+        bounds = [s.bounds for s in shown]
+        return Result(wgsl="\n".join(parts), shown=len(shown),
+                      bounds=th.merge_finite(bounds),
+                      unbounded=any(b is None for b in bounds))
 
     # -- directives
 
@@ -288,23 +278,72 @@ class Translator:
         raise self.error("unknown directive '> " + " ".join(parts)
                          + "', expected something like '> set unit length mm'")
 
+    # -- making values
+
+    def const_num(self, x):
+        try:
+            return Num(float(x), wgsl_float(x))
+        except ValueError as e:
+            raise self.error(str(e)) from None
+
+    def const_vec(self, v):
+        try:
+            v = tuple(float(x) for x in v)
+            return Vec(v, wgsl_vec(v))
+        except ValueError as e:
+            raise self.error(str(e)) from None
+
+    def new_function(self, prefix, params, ret, lines):
+        name = f"{prefix}_{len(self.functions)}"
+        body = "".join(f"    {l}\n" for l in lines)
+        self.functions.append(f"fn {name}({params}) -> {ret} {{\n{body}}}\n")
+        return name
+
+    def new_solid(self, lines, bounds, inputs=()):
+        for s in inputs:
+            self.consumed.add(s.fn)
+        return Solid(self.new_function("solid", "p: vec3f", "f32", lines), bounds)
+
+    def new_value(self, kind, lines):
+        ret = "f32" if kind is Num else "vec3f"
+        return kind(None, f"{self.new_function('value', '', ret, lines)}()")
+
+    def materialize(self, v):
+        """Give a runtime number/vector its own function, so later uses share it."""
+        if isinstance(v, (Num, Vec)) and v.value is None and not _VALUE_CALL.match(v.expr):
+            return self.new_value(type(v), [f"return {v.expr};"])
+        return v
+
     # -- expressions
 
     def eval(self, node, values):
         kind = node[0]
         if kind == "num":
-            return node[1]
+            return self.const_num(node[1])
         if kind == "var":
             return values[node[1]]
         if kind == "vec":
             items = [self.eval(n, values) for n in node[1]]
             for item in items:
-                if not isinstance(item, float):
+                if not isinstance(item, Num):
                     raise self.error(f"vectors can only hold numbers, got a {type_name(item)}")
-            return tuple(items)
+            if len(items) != 3:
+                raise self.error(f"vectors need 3 numbers {{x, y, z}}, got {len(items)}")
+            if all(x.value is not None for x in items):
+                return self.const_vec([x.value for x in items])
+            return Vec(None, "vec3f(" + ", ".join(x.expr for x in items) + ")")
         if kind == "un":
             v = self.eval(node[2], values)
-            return self.arith(node[1], 0.0, v) if node[1] == "-" else self.arith("+", 0.0, v)
+            if not isinstance(v, (Num, Vec)):
+                hint = ", use invert() for solids" if isinstance(v, Solid) else ""
+                raise self.error(f"can't use {node[1]!r} on a {type_name(v)}{hint}")
+            if node[1] == "+":
+                return v
+            if v.value is None:
+                return type(v)(None, f"(-({v.expr}))")
+            if isinstance(v, Num):
+                return self.const_num(-v.value)
+            return self.const_vec([-x for x in v.value])
         if kind == "bin":
             return self.arith(node[1], self.eval(node[2], values), self.eval(node[3], values))
         if kind == "call":
@@ -312,46 +351,40 @@ class Translator:
         raise self.error(f"can't evaluate {kind!r}")
 
     def arith(self, op, a, b):
-        if isinstance(a, float) and isinstance(b, float):
-            return self.arith_num(op, a, b)
-        if isinstance(a, (float, tuple)) and isinstance(b, (float, tuple)):
-            if isinstance(a, tuple) and isinstance(b, tuple) and len(a) != len(b):
-                raise self.error(f"can't {op} vectors of different sizes "
-                                 f"({len(a)} and {len(b)})")
-            n = len(a) if isinstance(a, tuple) else len(b)
-            av = a if isinstance(a, tuple) else (a,) * n
-            bv = b if isinstance(b, tuple) else (b,) * n
-            return tuple(self.arith_num(op, x, y) for x, y in zip(av, bv))
-        hint = ""
-        if isinstance(a, Solid) or isinstance(b, Solid):
-            hint = ", use union/subtract/intersect for solids"
-        raise self.error(f"can't use {op!r} on a {type_name(a)} and a {type_name(b)}{hint}")
+        if not (isinstance(a, (Num, Vec)) and isinstance(b, (Num, Vec))):
+            hint = ""
+            if isinstance(a, Solid) or isinstance(b, Solid):
+                hint = ", use union/subtract/intersect for solids"
+            raise self.error(f"can't use {op!r} on a {type_name(a)} and a {type_name(b)}{hint}")
+        if op not in th.ARITH:
+            raise self.error(f"unknown operator {op!r}")
+        py, tpl = th.ARITH[op]
+        is_vec = isinstance(a, Vec) or isinstance(b, Vec)
 
-    def arith_num(self, op, a, b):
+        if a.value is not None and b.value is not None:
+            if not is_vec:
+                return self.const_num(self.arith_num(op, py, a.value, b.value))
+            av = a.value if isinstance(a, Vec) else (a.value,) * 3
+            bv = b.value if isinstance(b, Vec) else (b.value,) * 3
+            return self.const_vec([self.arith_num(op, py, x, y) for x, y in zip(av, bv)])
+
+        ae = a.expr if isinstance(a, Vec) or not is_vec else f"vec3f({a.expr})"
+        be = b.expr if isinstance(b, Vec) or not is_vec else f"vec3f({b.expr})"
+        return (Vec if is_vec else Num)(None, th.substitute(tpl, [ae, be], self.units))
+
+    def arith_num(self, op, py, a, b):
         try:
-            if op == "+":
-                return a + b
-            if op == "-":
-                return a - b
-            if op == "*":
-                return a * b
-            if op == "/":
-                return a / b
-            if op == "%":
-                return a - b * math.floor(a / b)
-            if op == "^":
-                r = math.pow(a, b)
-                return r
+            return py(a, b)
         except ZeroDivisionError:
             raise self.error("division by zero") from None
         except (OverflowError, ValueError):
             raise self.error(f"{a:g} {op} {b:g} has no real answer") from None
-        raise self.error(f"unknown operator {op!r}")
 
     # -- calls
 
     def call(self, name, arg_nodes, values):
         if name in ("show", "hide"):
+            last = None
             for n in arg_nodes:
                 v = self.eval(n, values)
                 if not isinstance(v, Solid):
@@ -359,15 +392,23 @@ class Translator:
                 self.forced[v.fn] = (name == "show")
                 if name == "show":
                     self.candidates.append(v)
-            return None
+                last = v
+            return last
 
-        handler = BUILTINS.get(name)
-        if handler is None:
-            close = difflib.get_close_matches(name, list(BUILTINS) + ["show", "hide"], n=1)
-            hint = f", did you mean {close[0]}()?" if close else ""
-            raise self.error(f"unknown function {name}(){hint}")
         args = [self.eval(n, values) for n in arg_nodes]
-        return handler(self, name, args)
+        if name in SPECIAL:
+            return SPECIAL[name](self, name, args)
+        if name in th.NUMBER_FUNCS:
+            return self.number_call(name, args)
+        if name in th.SOLIDS:
+            return self.solid_call(name, args)
+        if name in th.TRANSFORMS:
+            return self.transform_call(name, args)
+
+        known = [*SPECIAL, *th.NUMBER_FUNCS, *th.SOLIDS, *th.TRANSFORMS, "show", "hide"]
+        close = difflib.get_close_matches(name, known, n=1)
+        hint = f", did you mean {close[0]}()?" if close else ""
+        raise self.error(f"unknown function {name}(){hint}")
 
     # -- argument checking
 
@@ -384,285 +425,263 @@ class Translator:
         s = "" if want == "1" else "s"
         raise self.error(f"{name}() takes {want} argument{s}, got {len(args)}")
 
-    def num(self, name, v, what="argument"):
-        if not isinstance(v, float):
-            raise self.error(f"{name}() {what} should be a number, got a {type_name(v)}")
-        return v
-
-    def vec3(self, name, v, what="argument", allow_number=False):
-        if allow_number and isinstance(v, float):
-            return (v, v, v)
-        if not isinstance(v, tuple) or len(v) != 3:
-            got = f"a {len(v)} item vector" if isinstance(v, tuple) else f"a {type_name(v)}"
-            raise self.error(f"{name}() {what} should be a vector {{x, y, z}}, got {got}")
-        return v
-
     def solid(self, name, v, what="argument"):
         if not isinstance(v, Solid):
             raise self.error(f"{name}() {what} should be a solid, got a {type_name(v)}")
         return v
 
-    def length(self, name, v, what="size", positive=True):
-        x = self.num(name, v, what) * self.length_scale
-        if positive and x <= 0:
-            raise self.error(f"{name}() {what} has to be bigger than 0")
-        return x
+    def check_arg(self, name, kind, label, v):
+        if kind == "S":
+            return self.solid(name, v, label)
 
-    # -- making solids
+        if kind.startswith("N"):
+            if not isinstance(v, Num):
+                raise self.error(f"{name}() {label} should be a number, got a {type_name(v)}")
+            if v.value is not None:
+                if kind == "N+" and v.value <= 0:
+                    raise self.error(f"{name}() {label} has to be bigger than 0")
+                if kind == "N0" and v.value < 0:
+                    raise self.error(f"{name}() {label} can't be negative")
+                if kind == "N!0" and v.value == 0:
+                    raise self.error(f"{name}() {label} can't be 0")
+            return v
 
-    def new_solid(self, body, bounds, inputs=()):
-        """Add a WGSL function for a solid. `body` is the code inside it."""
-        for s in inputs:
-            self.consumed.add(s.fn)
-        fn = f"solid_{len(self.functions)}"
-        self.functions.append(f"fn {fn}(p: vec3f) -> f32 {{\n{body}\n}}\n")
-        return Solid(fn, bounds)
+        if kind.startswith("VN") and isinstance(v, Num):
+            v = (self.const_vec((v.value,) * 3) if v.value is not None
+                 else Vec(None, f"vec3f({v.expr})"))
+        if not isinstance(v, Vec):
+            raise self.error(f"{name}() {label} should be a vector {{x, y, z}}, "
+                             f"got a {type_name(v)}")
+        if v.value is not None:
+            if kind == "V+" and min(v.value) <= 0:
+                raise self.error(f"{name}() {label} has to be bigger than 0 on every axis")
+            if kind == "Vn" and not any(v.value):
+                raise self.error(f"{name}() {label} can't be {{0, 0, 0}}")
+            if kind == "VN!0" and 0.0 in v.value:
+                raise self.error(f"{name}() {label} can't be 0 on any axis")
+        return v
 
-    def f(self, x):
-        try:
-            return wgsl_float(x)
-        except ValueError as e:
-            raise self.error(str(e)) from None
+    def check_args(self, name, sig, args):
+        full = expand_sig(sig, len(args))
+        if full is None:
+            star = bool(sig) and _kind(sig[-1]).endswith("*")
+            self.expect_count(name, args, len(sig) - star, -1 if star else len(sig))
+        return [self.check_arg(name, kind, label, a) for (kind, label), a in zip(full, args)]
+
+    # -- table-driven calls
+
+    def number_call(self, name, args):
+        for f in th.NUMBER_FUNCS[name]:
+            sig = expand_sig(f.sig, len(args))
+            if sig is not None and all(isinstance(a, Num if k == "N" else Vec)
+                                       for k, a in zip(sig, args)):
+                break
+        else:
+            usage = " or ".join(f"{name}({', '.join(describe(k) for k in f.sig)})"
+                                for f in th.NUMBER_FUNCS[name])
+            got = ", ".join(type_name(a) for a in args) or "nothing"
+            raise self.error(f"use {usage}, got {name}({got})")
+
+        if all(a.value is not None for a in args):
+            try:
+                r = f.py(self.u, *[a.value for a in args])
+            except (ValueError, OverflowError, ZeroDivisionError):
+                raise self.error(f"{name}() has no real answer for these arguments") from None
+            if isinstance(r, complex):
+                raise self.error(f"{name}() has no real answer here")
+            return self.const_num(r) if f.ret == "N" else self.const_vec(r)
+
+        exprs = [a.expr for a in args]
+        if f.fold:
+            e = exprs[0]
+            for x in exprs[1:]:
+                e = th.substitute(f.wgsl, [e, x], self.units)
+        else:
+            e = th.substitute(f.wgsl, exprs, self.units)
+        return (Num if f.ret == "N" else Vec)(None, e)
+
+    def solid_call(self, name, args):
+        op = th.SOLIDS[name]
+        vals = self.check_args(name, op.sig, args)
+        solids = [v for v in vals if isinstance(v, Solid)]
+        data = [v for v in vals if not isinstance(v, Solid)]
+        n = len(solids)
+
+        tpl = op.body(n) if callable(op.body) else op.body
+        needs = op.needs(n) if callable(op.needs) else op.needs
+        self.needs.update(dict.fromkeys(needs))
+
+        lines = [f"let i{k} = {d.expr};" for k, d in enumerate(data)]
+        extra = op.derive([d.value for d in data], [s.bounds for s in solids], self.u) \
+            if op.derive else {}
+        body = th.substitute(tpl, [f"i{k}" for k in range(len(data))], self.units,
+                             **{f"f_{k}": s.fn for k, s in enumerate(solids)}, **extra)
+        bounds = (op.bounds([d.value for d in data], [s.bounds for s in solids], self.u)
+                  if op.bounds else None)
+        return self.new_solid(lines + body.splitlines(), bounds, solids)
+
+    def transform_call(self, name, args):
+        op = th.TRANSFORMS[name]
+        vals = self.check_args(name, op.sig, args)
+        known = tuple(v.value for v in vals)
+        if op.affine and all(x is not None for x in known):
+            return Transform((Affine(*op.affine(known, self.u)),))
+        self.needs.update(dict.fromkeys(op.needs))
+        return Transform((Warp(name, op, known, tuple(v.expr for v in vals),
+                               tuple(self.units.items())),))
+
+    # -- applying transforms
+
+    def warp_lines(self, j, seg, src):
+        pre = f"t{j}_"
+        args = [f"{pre}i{k}" for k in range(len(seg.exprs))]
+        return th.substitute(src, args, dict(seg.units), s=pre).splitlines()
+
+    def warp_inputs(self, segs):
+        return [f"let t{j}_i{k} = {e};"
+                for j, s in enumerate(segs) if isinstance(s, Warp)
+                for k, e in enumerate(s.exprs)]
+
+    def apply_solid(self, tr, x):
+        segs = tr.segments
+        if not segs:
+            return x
+        lines = ["var q = p;"] + self.warp_inputs(segs)
+        for j in reversed(range(len(segs))):           # undo the last step first
+            s = segs[j]
+            if isinstance(s, Affine):
+                if s.m == th.IDENTITY:
+                    lines.append(f"q = q - {wgsl_vec(s.t)};")
+                else:
+                    lines.append(f"q = {wgsl_mat(th.mat_inverse(s.m))} * (q - {wgsl_vec(s.t)});")
+            else:
+                lines += self.warp_lines(j, s, s.op.inv)
+        lines.append(f"var d = {x.fn}(q);")
+        for j, s in enumerate(segs):                   # correct d from the inside out
+            if isinstance(s, Affine):
+                if s.kmin != 1.0:
+                    lines.append(f"d = d * {wgsl_float(s.kmin)};")
+            elif s.op.post:
+                lines += self.warp_lines(j, s, s.op.post)
+        lines.append("return d;")
+
+        bounds = x.bounds
+        for s in segs:
+            bounds = self.map_bounds(s, bounds)
+        return self.new_solid(lines, bounds, [x])
+
+    def map_bounds(self, s, b):
+        if b is None:
+            return None
+        if isinstance(s, Affine):
+            c = tuple(x + y for x, y in zip(th.mat_vec(s.m, b[0]), s.t))
+            return (c, b[1] * s.kmax)
+        if s.op.bounds is None:
+            return None
+        return s.op.bounds(b, s.vals, th.scales(dict(s.units)))
+
+    def apply_vec(self, tr, v):
+        segs = tr.segments
+        for s in segs:
+            if isinstance(s, Warp) and s.op.fwd is None:
+                raise self.error(f"{s.name}() is not a point map, so apply() "
+                                 f"can't move a vector with it")
+        L = self.u.length
+
+        foldable = v.value is not None and all(
+            isinstance(s, Affine) or (s.op.py_fwd and None not in s.vals) for s in segs)
+        if foldable:
+            p = tuple(c * L for c in v.value)
+            for s in segs:
+                if isinstance(s, Affine):
+                    p = tuple(x + y for x, y in zip(th.mat_vec(s.m, p), s.t))
+                else:
+                    p = s.op.py_fwd(s.vals, th.scales(dict(s.units)), p)
+            return self.const_vec([c / L for c in p])
+
+        lines = [f"var v = ({v.expr}) * {wgsl_float(L)};"] + self.warp_inputs(segs)
+        for j, s in enumerate(segs):
+            if isinstance(s, Affine):
+                lines.append(f"v = {wgsl_mat(s.m)} * v + {wgsl_vec(s.t)};")
+            else:
+                lines += self.warp_lines(j, s, s.op.fwd)
+        lines.append(f"return v / {wgsl_float(L)};")
+        return self.new_value(Vec, lines)
 
 
-# ---- builtins ------------------------------------------------------------
-
-def b_sphere(t, name, args):
-    t.expect_count(name, args, 1)
-    r = t.length(name, args[0], "radius")
-    return t.new_solid(f"    return onyx_sphere(p, {t.f(r)});", ((0.0, 0.0, 0.0), r))
-
-
-def b_cube(t, name, args):
-    t.expect_count(name, args, 1)
-    r = t.length(name, args[0])
-    return t.new_solid(f"    return onyx_box(p, vec3f({t.f(r)}));",
-                       ((0.0, 0.0, 0.0), r * math.sqrt(3)))
-
-
-def b_box(t, name, args):
-    t.expect_count(name, args, 1)
-    v = t.vec3(name, args[0], "size")
-    h = tuple(t.length(name, x, "size") for x in v)
-    return t.new_solid(f"    return onyx_box(p, {wgsl_vec(h)});",
-                       ((0.0, 0.0, 0.0), math.hypot(*h)))
-
-
-def b_cylinder(t, name, args):
-    t.expect_count(name, args, 2)
-    r = t.length(name, args[0], "radius")
-    h = t.length(name, args[1], "height")
-    return t.new_solid(f"    return onyx_cylinder(p, {t.f(r)}, {t.f(h)});",
-                       ((0.0, 0.0, 0.0), math.hypot(r, h)))
-
-
-def b_torus(t, name, args):
-    t.expect_count(name, args, 2)
-    big_r = t.length(name, args[0], "ring radius")
-    r = t.length(name, args[1], "tube radius")
-    return t.new_solid(f"    return onyx_torus(p, {t.f(big_r)}, {t.f(r)});",
-                       ((0.0, 0.0, 0.0), big_r + r))
-
-
-def combine(t, template, solids, extra=()):
-    """Body that evaluates each input once and folds them with a template."""
-    lines = [f"    let d{i} = {s.fn}(p);" for i, s in enumerate(solids)]
-    expr = "d0"
-    for i in range(1, len(solids)):
-        expr = th.substitute(template, [expr, f"d{i}", *extra], {})
-    lines.append(f"    return {expr};")
-    return "\n".join(lines)
-
-
-def b_boolean(t, name, args):
-    t.expect_count(name, args, 2, -1)
-    solids = [t.solid(name, a) for a in args]
-    if name == "union":
-        bounds = merge_bounds([s.bounds for s in solids]) if all(s.bounds for s in solids) else None
-    elif name == "intersect":
-        finite = [s.bounds for s in solids if s.bounds]
-        bounds = min(finite, key=lambda b: b[1]) if finite else None
-    else:  # subtract keeps the first one
-        bounds = solids[0].bounds
-    template = th.d_basic[name][1]
-    return t.new_solid(combine(t, template, solids), bounds, solids)
-
-
-def b_smooth(t, name, args):
-    t.expect_count(name, args, 3)
-    a = t.solid(name, args[0], "first argument")
-    b = t.solid(name, args[1], "second argument")
-    k = t.length(name, args[2], "smoothing radius", positive=False)
-    if k < 0:
-        raise t.error(f"{name}() smoothing radius can't be negative")
-    if name == "smooth_union":
-        template = th.d_basic["smooth_union"][1]
-        bounds = merge_bounds([a.bounds, b.bounds]) if a.bounds and b.bounds else None
-        if bounds:
-            bounds = (bounds[0], bounds[1] + k)
-        body = combine(t, template, [a, b], [t.f(k)])
-    else:
-        template = th.d_basic["smooth_intersect"][1]
-        if name == "smooth_intersect":
-            finite = [s.bounds for s in (a, b) if s.bounds]
-            bounds = min(finite, key=lambda x: x[1]) if finite else None
-            body = combine(t, template, [a, b], [t.f(k)])
-        else:  # smooth_subtract = smooth intersect with the inside-out second solid
-            bounds = a.bounds
-            expr = th.substitute(template, ["d0", "d1", t.f(k)], {})
-            body = f"    let d0 = {a.fn}(p);\n    let d1 = -{b.fn}(p);\n    return {expr};"
-    return t.new_solid(body, bounds, [a, b])
-
-
-def b_invert(t, name, args):
-    t.expect_count(name, args, 1)
-    s = t.solid(name, args[0])
-    expr = th.substitute(th.d_basic["invert"][1], ["d0"], {})
-    return t.new_solid(f"    let d0 = {s.fn}(p);\n    return {expr};", None, [s])
-
-
-def b_expand(t, name, args):
-    t.expect_count(name, args, 2)
-    s = t.solid(name, args[0], "first argument")
-    d = t.length(name, args[1], "distance", positive=False)
-    expr = th.substitute(th.d_basic["expand"][1], ["d0", t.f(-d)], {})
-    bounds = (s.bounds[0], s.bounds[1] + max(d, 0.0)) if s.bounds else None
-    return t.new_solid(f"    let d0 = {s.fn}(p);\n    return {expr};", bounds, [s])
-
-
-def b_translate(t, name, args):
-    t.expect_count(name, args, 1)
-    v = t.vec3(name, args[0], "offset")
-    s = t.length_scale
-    return Transform(IDENTITY, tuple(x * s for x in v), 1.0, 1.0)
-
-
-def b_rotate(t, name, args):
-    t.expect_count(name, args, 1)
-    v = t.vec3(name, args[0], "angles")
-    a = t.angle_scale
-    return Transform(rotation(v[0] * a, v[1] * a, v[2] * a), (0.0, 0.0, 0.0), 1.0, 1.0)
-
-
-def b_scale(t, name, args):
-    t.expect_count(name, args, 1)
-    v = t.vec3(name, args[0], "factor", allow_number=True)
-    if any(x == 0 for x in v):
-        raise t.error("scale() can't scale by 0")
-    m = ((v[0], 0.0, 0.0), (0.0, v[1], 0.0), (0.0, 0.0, v[2]))
-    k = [abs(x) for x in v]
-    return Transform(m, (0.0, 0.0, 0.0), min(k), max(k))
-
+# ---- builtins that are not table-driven ----------------------------------
 
 def b_transform(t, name, args):
-    t.expect_count(name, args, 1, -1)
-    out = Transform(IDENTITY, (0.0, 0.0, 0.0), 1.0, 1.0)
+    segs = []
     for i, a in enumerate(args):
         if not isinstance(a, Transform):
             raise t.error(f"transform() argument {i + 1} should be a transform "
                           f"like rotate() or translate(), got a {type_name(a)}")
-        # apply `out` first, then `a`
-        m = mat_mul(a.m, out.m)
-        tr = tuple(x + y for x, y in zip(mat_vec(a.m, out.t), a.t))
-        out = Transform(m, tr, out.kmin * a.kmin, out.kmax * a.kmax)
-    return out
+        for s in a.segments:
+            compose(segs, s)
+    return Transform(tuple(segs))
 
 
 def b_apply(t, name, args):
     if len(args) != 2:
-        raise t.error(f"apply() takes a transform and a solid, got {len(args)} argument"
-                      + ("" if len(args) == 1 else "s"))
-    tr, s = args
+        raise t.error(f"apply() takes a transform and a solid, vector or transform, "
+                      f"got {len(args)} argument" + ("" if len(args) == 1 else "s"))
+    tr, x = args
     if not isinstance(tr, Transform):
         raise t.error(f"apply() first argument should be a transform, got a {type_name(tr)}")
-    s = t.solid(name, s, "second argument")
-    inv = mat_inverse(tr.m)
-    body = (f"    let q = {wgsl_mat(inv)} * (p - {wgsl_vec(tr.t)});\n"
-            f"    return {s.fn}(q) * {t.f(tr.kmin)};")
-    bounds = None
-    if s.bounds:
-        c, r = s.bounds
-        center = tuple(x + y for x, y in zip(mat_vec(tr.m, c), tr.t))
-        bounds = (center, r * tr.kmax)
-    return t.new_solid(body, bounds, [s])
+    if isinstance(x, Transform):
+        return b_transform(t, name, [x, tr])
+    if isinstance(x, Solid):
+        return t.apply_solid(tr, x)
+    if isinstance(x, Vec):
+        return t.apply_vec(tr, x)
+    raise t.error(f"apply() second argument should be a solid, vector or transform, "
+                  f"got a {type_name(x)}")
 
 
-def number_fn(fn, lo, hi=None, angle_in=False, angle_out=False):
-    def handler(t, name, args):
-        t.expect_count(name, args, lo, hi)
-        xs = [t.num(name, a) for a in args]
-        if angle_in:
-            xs = [x * t.angle_scale for x in xs]
-        try:
-            r = fn(*xs)
-        except (ValueError, OverflowError, ZeroDivisionError):
-            raise t.error(f"{name}() has no real answer for "
-                          + ", ".join(f"{x:g}" for x in xs)) from None
-        if isinstance(r, complex):
-            raise t.error(f"{name}() has no real answer here")
-        r = float(r)
-        if angle_out:
-            r /= t.angle_scale
-        return r
-    return handler
+def b_sample(t, name, args):
+    t.expect_count(name, args, 2)
+    s = t.solid(name, args[0], "first argument")
+    p = t.check_arg(name, "V", "point", args[1])
+    L = wgsl_float(t.u.length)
+    return Num(None, f"({s.fn}(({p.expr}) * {L}) / {L})")
 
 
-def _log(x, base=math.e):
-    return math.log(x, base)
+def b_normal(t, name, args):
+    t.expect_count(name, args, 2)
+    s = t.solid(name, args[0], "first argument")
+    p = t.check_arg(name, "V", "point", args[1])
+    L = t.u.length
+    f = s.fn
+    return t.new_value(Vec, [
+        f"let q = ({p.expr}) * {wgsl_float(L)};",
+        f"let h = {wgsl_float(1e-4 * L)};",
+        "let k = vec2f(1.0, -1.0);",
+        f"return normalize(k.xyy * {f}(q + k.xyy * h) + k.yyx * {f}(q + k.yyx * h)"
+        f" + k.yxy * {f}(q + k.yxy * h) + k.xxx * {f}(q + k.xxx * h));",
+    ])
 
 
-def _round(x):
-    return float(math.floor(x + 0.5))
+SPECIAL = {
+    "transform": b_transform,
+    "apply": b_apply,
+    "sample": b_sample,
+    "normal": b_normal,
+}
+
+# ---- names, for other modules (syntax highlighting, completion) ----------
+def _math_kind(name):
+    return "constant" if all(not f.sig for f in th.NUMBER_FUNCS[name]) else "math"
 
 
 BUILTINS = {
-    "sphere": b_sphere,
-    "cube": b_cube,
-    "box": b_box,
-    "cylinder": b_cylinder,
-    "torus": b_torus,
-
-    "union": b_boolean,
-    "intersect": b_boolean,
-    "subtract": b_boolean,
-    "smooth_union": b_smooth,
-    "smooth_intersect": b_smooth,
-    "smooth_subtract": b_smooth,
-    "invert": b_invert,
-    "expand": b_expand,
-
-    "translate": b_translate,
-    "rotate": b_rotate,
-    "scale": b_scale,
-    "transform": b_transform,
-    "apply": b_apply,
-
-    "pi": number_fn(lambda: math.pi, 0),
-    "e": number_fn(lambda: math.e, 0),
-    "phi": number_fn(lambda: (1 + math.sqrt(5)) / 2, 0),
-    "rho": number_fn(lambda: 1.3247179572447460, 0),
-    "abs": number_fn(abs, 1),
-    "sign": number_fn(lambda x: float((x > 0) - (x < 0)), 1),
-    "sqrt": number_fn(math.sqrt, 1),
-    "cbrt": number_fn(lambda x: math.copysign(abs(x) ** (1 / 3), x), 1),
-    "exp": number_fn(math.exp, 1),
-    "log": number_fn(_log, 1, 2),
-    "log2": number_fn(math.log2, 1),
-    "floor": number_fn(math.floor, 1),
-    "ceil": number_fn(math.ceil, 1),
-    "round": number_fn(_round, 1),
-    "min": number_fn(lambda *xs: min(xs), 1, -1),
-    "max": number_fn(lambda *xs: max(xs), 1, -1),
-    "pow": number_fn(math.pow, 2),
-    "sin": number_fn(math.sin, 1, angle_in=True),
-    "cos": number_fn(math.cos, 1, angle_in=True),
-    "tan": number_fn(math.tan, 1, angle_in=True),
-    "asin": number_fn(math.asin, 1, angle_out=True),
-    "acos": number_fn(math.acos, 1, angle_out=True),
-    "atan": number_fn(math.atan, 1, angle_out=True),
-    "atan2": number_fn(math.atan2, 2, angle_out=True),
+    **{n: _math_kind(n) for n in th.NUMBER_FUNCS},   # pi … / sin, length, …
+    **{n: "solid" for n in th.SOLIDS},                # primitives, booleans, extrude, …
+    **{n: "transform" for n in th.TRANSFORMS},        # translate, twist, revolve, …
+    **{n: "special" for n in SPECIAL},                # transform, apply, sample, normal
+    "show": "special",
+    "hide": "special",
 }
-
 
 def translate(source):
     """Script text -> Result. Raises ParseError, LexerError or TranslateError."""

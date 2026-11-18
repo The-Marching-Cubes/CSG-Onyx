@@ -39,7 +39,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "scriptlang"))
 
-from translator import translate, BUILTINS, TranslateError, ParseError, LexerError
+from scriptlang.translator import translate, BUILTINS, TranslateError, ParseError, LexerError
 from viewport import ViewportWidget
 
 EXAMPLE_SCRIPT = """# Example: rounded cube with three holes through it
