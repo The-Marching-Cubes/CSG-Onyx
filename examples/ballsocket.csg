@@ -1,0 +1,31 @@
+# Ball and socket example
+> set unit length mm;
+> set unit angle deg;
+
+ball = sphere(10);
+arm_1 = cylinder(5,20);
+arm_1 = apply(translate({0,0,-20}),arm_1);
+
+socket = cylinder(6,13);
+socket = apply(rotate({90,0,0}),socket);
+clearance = 0.3;
+socket = subtract(socket,expand(ball,clearance));
+
+socket_ring = apply(transform(
+		rotate({0,90,0}),
+		scale({5,1,1})
+	),torus(12,1));
+
+socket_ring = smooth_subtract(3,
+	socket_ring,
+	plane({0,0,1},0)
+	);
+
+arm_2 = cylinder(5,15);
+arm_2 = apply(translate({0,0,20+7}),arm_2);
+
+part_1 = smooth_union(0.5,ball,arm_1);
+part_2 = smooth_union(0.2,socket,socket_ring,arm_2);
+
+
+part_2 = apply(rotate({10,20,-10}),part_2);

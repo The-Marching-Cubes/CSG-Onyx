@@ -1,0 +1,40 @@
+# Screw example
+> set unit length mm;
+> set unit angle deg;
+
+# Create thread profile
+a = plane({1,0,0},1);
+e = plane({0,0,1},1);
+
+body = smooth_intersect(0.1,a,e);
+
+X = transform(
+	rotate({0,45,0}),
+	scale({1,1,sqrt(3)/3})
+);
+
+body = apply(X,body);
+
+# Turn profile into thread
+thread = helix(body,0.3,2);
+
+
+
+# Build hex head with boxes
+head_diameter = 2;
+hex_side = head_diameter/sqrt(3);
+
+head = box({hex_side,head_diameter,0.5});
+
+head = union(
+	head,
+	apply(rotate({0,0,60}),head),
+	apply(rotate({0,0,120}),head)
+);
+
+head = apply(
+	translate({0,0,2}),
+	head
+);
+
+screw = union(thread,head);
