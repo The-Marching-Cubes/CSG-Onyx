@@ -47,6 +47,7 @@ class ViewportWidget(QRenderWidget):
         )
         self.add_event_handler(self._on_wheel, "wheel")
         self.add_event_handler(self._on_key, "key_down")
+        self.add_event_handler(self._on_key, "key_up")
         self.request_draw(self._draw)
 
     # ---- public API -----------------------------------------------------
@@ -198,7 +199,10 @@ class ViewportWidget(QRenderWidget):
         self._last_pos = pos
 
         if self._drag_button == BUTTON_LEFT:
-            self.camera.orbit(dx, dy)
+            if "Shift" in event.get("modifiers", ()):
+                self.camera.pan(dx, dy, self.get_logical_size()[1])
+            else:
+                self.camera.orbit(dx, dy)
         elif self._drag_button in (BUTTON_RIGHT, BUTTON_MIDDLE):
             self.camera.pan(dx, dy, self.get_logical_size()[1])
         self.request_draw()

@@ -3,28 +3,27 @@
 > set unit angle deg;
 
 # Create thread profile
-a = plane({1,0,0},1);
-e = plane({0,0,1},1);
+a = plane({1,0,sqrt(3)},0);
+e = plane({1,0,-sqrt(3)},0);
 
-body = smooth_intersect(0.1,a,e);
+body = smooth_intersect(0.2,a,e);
 
-X = transform(
-	rotate({0,45,0}),
-	scale({1,1,sqrt(3)/3})
-);
+thread_radius = 5;
+body = apply(
+	translate({thread_radius,0,0}),
+	body);
 
-body = apply(X,body);
 
 # Turn profile into thread
-thread = helix(body,0.3,2);
+thread = helix(body,1.5,10);
 
 
 
 # Build hex head with boxes
-head_diameter = 2;
+head_diameter = 8;
 hex_side = head_diameter/sqrt(3);
 
-head = box({hex_side,head_diameter,0.5});
+head = box({hex_side,head_diameter,1.5});
 
 head = union(
 	head,
@@ -33,8 +32,9 @@ head = union(
 );
 
 head = apply(
-	translate({0,0,2}),
+	translate({0,0,10}),
 	head
 );
 
 screw = union(thread,head);
+
