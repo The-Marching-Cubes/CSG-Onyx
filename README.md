@@ -30,5 +30,8 @@ hole = cylinder(5.5, 20);
 subtract(body, hole);
 ```
 
-The full list of shapes, booleans, transforms and math functions is at the top of
-`scriptlang/translator.py`.
+More examples are in `examples\`
+
+The full list of shapes, booleans, transforms and math functions is at the bottom of
+`scriptlang/translator_helpers.py`.
+
