@@ -1,7 +1,8 @@
 import unittest
 
-import parser as ps
-import tokenizer as tk
+from scriptlang import parser as ps
+from scriptlang import tokenizer as tk
+from scriptlang.errors import ScriptError
 
 
 def num(x):
@@ -78,7 +79,7 @@ class ParserTests(unittest.TestCase):
                          [("directive", "set", "unit", "length", "cm")])
 
     def test_example_script_parses(self):
-        ast = ps.parse(ps.s0)
+        ast = ps.parse(ps.EXAMPLE_SCRIPT)
         self.assertGreater(len(ast), 10)
 
     def test_positions(self):
@@ -126,6 +127,13 @@ class ParserErrorTests(unittest.TestCase):
 
     def test_assign_to_non_name(self):
         self.error("1 = 2;")
+
+    def test_errors_share_a_base_class(self):
+        self.assertIsInstance(self.error("a = 1"), ScriptError)
+        self.assertIsInstance(self.error("a = @;"), ScriptError)
+
+    def test_error_message_has_column(self):
+        self.assertEqual(str(self.error("a = 1")), "line 1, col 6: expected ';', got 'eof'")
 
 
 if __name__ == "__main__":

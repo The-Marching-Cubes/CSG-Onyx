@@ -1,6 +1,7 @@
 import unittest
 
-import tokenizer as tk
+from scriptlang import tokenizer as tk
+from scriptlang.errors import ScriptError
 
 
 def kinds(src):
@@ -61,6 +62,18 @@ class TokenizerTests(unittest.TestCase):
             list(tk.tokenize("ab @"))
         self.assertEqual(ctx.exception.pos, 3)
         self.assertIn("'@'", str(ctx.exception))
+
+    def test_lexer_error_is_a_script_error(self):
+        with self.assertRaises(ScriptError):
+            list(tk.tokenize("#> fine <# @"))
+
+    def test_block_comment_then_code(self):
+        self.assertEqual(kinds("#> a\n b <# x #> c <# y"), ["id", "id"])
+
+    def test_long_input_is_linear(self):
+        # used to slice the string for every token (quadratic)
+        src = "a = 1;\n" * 20000
+        self.assertEqual(len(list(tk.tokenize(src))), 80000)
 
     def test_getlinecol(self):
         s = "ab\ncd\nef"
