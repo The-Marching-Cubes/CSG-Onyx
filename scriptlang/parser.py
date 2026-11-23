@@ -1,20 +1,46 @@
-import tokenizer as tk
+"""LL parser for Onyx scripts. Produces a list of statement tuples.
 
-class ParseError(Exception):
-    def __init__(self, msg, pos):
-        super().__init__(msg, pos)
-        self.msg = msg
-        self.pos = pos
-        self.line = None
-        self.col = None
+Grammar
+-------
+    program     = { statement } ;
 
-    def __str__(self):
-        if self.line is None:
-            return self.msg
-        return f"line {self.line}, col {self.col}: {self.msg}"
+    statement   = directive
+                | assignment
+                | expr_stmt ;
 
-# LL parser
-# Take CSCE A331 for more information
+    directive   = ">" { token } ";" ;
+    assignment  = IDENT "=" expr ";" ;
+    expr_stmt   = expr ";" ;
+
+    expr        = additive ;
+    additive    = term { ( "+" | "-" ) term } ;
+    term        = unary { ( "*" | "/" | "%" ) unary } ;
+    unary       = [ "-" | "+" ] power ;
+    power       = primary [ "^" unary ] ;      (* right associative *)
+
+    primary     = NUMBER
+                | call
+                | IDENT
+                | vector
+                | "(" expr ")" ;
+
+    call        = IDENT "(" [ args ] ")" ;
+    args        = expr { "," expr } ;
+    vector      = "{" [ args ] "}" ;
+
+Nodes
+-----
+    ("assign", name, expr)   ("expr", expr)   ("directive", word, ...)
+    ("num", float)  ("var", name)  ("vec", [expr])  ("call", name, [expr])
+    ("un", op, expr)  ("bin", op, left, right)
+"""
+
+from . import tokenizer as tk
+from .errors import LexerError, ParseError
+
+__all__ = ["Parser", "parse", "parse_with_positions", "ParseError", "EXAMPLE_SCRIPT"]
+
+
 class Parser:
     def __init__(self, text):
         self.gen = tk.tokenize(text)
@@ -36,14 +62,10 @@ class Parser:
     def at(self, name, k=0):
         return self.peek(k)[0] == name
 
-    def is_kw(self, word, k=0):
-        t = self.peek(k)
-        return t[0] == "id" and t[2] == word
-
     def eat(self, name):
         t = self.peek()
         if t[0] != name:
-            raise ParseError(f"expected {name!r}, got {t[0]!r}",t[1])
+            raise ParseError(f"expected {name!r}, got {t[0]!r}", t[1])
         self.i += 1
         return t
 
@@ -73,7 +95,7 @@ class Parser:
         parts = []
         while not self.at(";"):
             if self.at("eof"):
-                raise ParseError(f"unterminated directive",self.end)
+                raise ParseError("unterminated directive", self.end)
             parts.append(self.peek()[2])
             self.i += 1
         self.eat(";")
@@ -134,7 +156,7 @@ class Parser:
             e = self.expr()
             self.eat(")")
             return e
-        raise ParseError(f"unexpected {t[0]!r}",t[1])
+        raise ParseError(f"unexpected {t[0]!r}", t[1])
 
     def args(self, closer):
         items = []
@@ -156,7 +178,7 @@ def parse_with_positions(text):
     p = Parser(text)
     try:
         return p.program(), p.positions
-    except (ParseError, tk.LexerError) as error:
+    except (ParseError, LexerError) as error:
         error.line, error.col = tk.getlinecol(text, error.pos)
         raise
 
@@ -164,13 +186,16 @@ def parse_with_positions(text):
 def parse(text):
     return parse_with_positions(text)[0]
 
-s0 = """
+
+# A tour of the syntax. It parses, but does not translate: the apply(t2)
+# calls near the end have no solid to move (the tests rely on that).
+EXAMPLE_SCRIPT = """
 # Example script:
 
 > set unit length cm;   # Sets globals, such as desired units.
 > set unit angle deg;
 
-a = cube(1);            # Creates a sube of radius 1, is at origin
+a = cube(1);            # Creates a cube of half size 1, at the origin
 b = sphere(1.2);
 c = intersect(a,b);     # Boolean intersection
 union(a,b);             # This line creates a solid, but doesn't assign it to a variable
@@ -206,34 +231,4 @@ hide(c3);           # Manually ignores c3 solid from rendering
 
 
 if __name__ == "__main__":
-    print(parse(s0))
-
-# Grammar
-"""
-program     = { statement } ;
-
-statement   = directive
-            | assignment
-            | expr_stmt ;
-
-directive   = [ ">" ] IDENT*;
-assignment  = IDENT "=" expr ";" ;
-expr_stmt   = expr ";" ;
-
-expr        = additive ;
-additive    = term { ( "+" | "-" ) term } ;
-term        = unary { ( "*" | "/" | "%" ) unary } ;
-unary       = [ "-" | "+" ] power ;
-power       = primary [ "^" unary ] ;      (* right associative *)
-
-primary     = NUMBER
-            | call
-            | IDENT
-            | vector
-            | "(" expr ")" ;
-
-call        = IDENT "(" [ args ] ")" ;
-args        = expr { "," expr } ;
-vector      = "{" [ args ] "}" ;
-"""
-
+    print(parse(EXAMPLE_SCRIPT))

@@ -1,12 +1,16 @@
 import math
 import unittest
+from pathlib import Path
 
-import parser as ps
-import translator as tr
-import translator_helpers as th
-from translator import TranslateError
+from scriptlang import parser as ps
+from scriptlang import ssa
+from scriptlang import translator as tr
+from scriptlang.errors import ScriptError, TranslateError
+from scriptlang.values import Num, Vec
 
 from . import gpu
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
 def run(src):
@@ -17,10 +21,11 @@ class ValueTests(unittest.TestCase):
     """Numbers and vectors are worked out in Python, check the math."""
 
     def eval(self, expr, prefix=""):
+        """Value of an expression: float, tuple, or a Num/Vec when GPU-only."""
         src = prefix + f"\n__x = {expr};"
         t = tr.Translator(src)
         ast, _ = ps.parse_with_positions(src)
-        lines = th.add_references(ast)
+        lines = ssa.add_references(ast)
         values = {}
         for i in range(len(ast)):
             node = lines[i]
@@ -29,7 +34,8 @@ class ValueTests(unittest.TestCase):
                 values[i] = None
             else:
                 values[i] = t.eval(node[1], values)
-        return values[len(ast) - 1]
+        v = values[len(ast) - 1]
+        return v.value if isinstance(v, (Num, Vec)) and v.value is not None else v
 
     def test_arithmetic(self):
         self.assertEqual(self.eval("1 + 2 * 3"), 7.0)
@@ -85,7 +91,8 @@ class ErrorTests(unittest.TestCase):
         self.assertIn("takes 1 argument, got 2", str(self.error("sphere(1, 2);")))
         self.assertIn("takes 2 arguments", str(self.error("cylinder(1);")))
         self.assertIn("at least 2", str(self.error("union(sphere(1));")))
-        self.assertIn("1 to 2", str(self.error("x = log(1, 2, 3);")))
+        self.assertIn("use log(number) or log(number, number)",
+                      str(self.error("x = log(1, 2, 3);")))
 
     def test_wrong_types(self):
         self.assertIn("should be a solid", str(self.error("union(sphere(1), 2);")))
@@ -100,7 +107,8 @@ class ErrorTests(unittest.TestCase):
         self.error("cube(-1);")
         self.error("scale(0);")
         self.error("box({1, 2});")
-        self.error("smooth_union(sphere(1), cube(1), -1);")
+        self.error("smooth_union(-1, sphere(1), cube(1));")
+        self.assertIn("smoothing radius", str(self.error("smooth_union(sphere(1), cube(1), 1);")))
 
     def test_math_errors(self):
         self.assertIn("division by zero", str(self.error("x = 1 / 0;")))
@@ -114,14 +122,24 @@ class ErrorTests(unittest.TestCase):
         self.error("> make it nice;")
 
     def test_apply_without_solid(self):
-        # the example script at the bottom of parser.py has apply(t2) with no solid
-        e = self.error(ps.s0)
+        # the example script in parser.py has apply(t2) with no solid
+        src = ps.EXAMPLE_SCRIPT
+        e = self.error(src)
         self.assertIn("apply()", str(e))
-        self.assertEqual(e.line, ps.s0.count("\n", 0, ps.s0.index("b2 = apply")) + 1)
+        self.assertEqual(e.line, src.count("\n", 0, src.index("b2 = apply")) + 1)
 
     def test_parse_errors_pass_through(self):
         with self.assertRaises(ps.ParseError):
             run("sphere(1)")
+
+    def test_all_errors_are_script_errors(self):
+        for src in ("sphere(1)", "a = @;", "sphear(1);", "> set unit length furlong;"):
+            with self.subTest(src=src):
+                with self.assertRaises(ScriptError):
+                    run(src)
+
+    def test_point_maps_only(self):
+        self.assertIn("not a point map", str(self.error("apply(mirror({1, 0, 0}), {1, 2, 3});")))
 
 
 class VisibilityTests(unittest.TestCase):
@@ -206,20 +224,31 @@ class BoundsTests(unittest.TestCase):
         self.assertIsNone(run("invert(sphere(1));").bounds)
 
 
-class MatrixTests(unittest.TestCase):
-    def test_inverse(self):
-        m = tr.mat_mul(tr.rotation(0.3, -1.2, 2.0), ((2, 0, 0), (0, 3, 0), (0, 0, 0.5)))
-        ident = tr.mat_mul(m, tr.mat_inverse(m))
-        for i in range(3):
-            for j in range(3):
-                self.assertAlmostEqual(ident[i][j], 1.0 if i == j else 0.0)
+class ResultTests(unittest.TestCase):
+    def test_units_reported(self):
+        r = run("> set unit length mm; > set unit angle deg; sphere(1);")
+        self.assertEqual((r.length_unit, r.angle_unit), ("mm", "deg"))
+        self.assertEqual(run("sphere(1);").length_unit, "m")
 
-    def test_wgsl_float(self):
-        self.assertEqual(tr.wgsl_float(1.0), "1.0")
-        self.assertEqual(tr.wgsl_float(3), "3.0")
-        self.assertEqual(tr.wgsl_float(1e-05), "1e-05")
-        with self.assertRaises(ValueError):
-            tr.wgsl_float(float("inf"))
+    def test_unbounded_flag(self):
+        self.assertTrue(run("plane({0, 0, 1}, 0);").unbounded)
+        self.assertFalse(run("sphere(1);").unbounded)
+        r = run("sphere(1); plane({0, 0, 1}, 0);")
+        self.assertTrue(r.unbounded)
+        self.assertIsNotNone(r.bounds)      # the finite part still frames the view
+
+    def test_runtime_values(self):
+        # sample()/normal() are only known on the GPU, they become value functions
+        r = run("a = sphere(1); d = sample(a, {2, 0, 0}); n = normal(a, {0, 0, 2});"
+                "apply(translate(n * d), cube(0.5));")
+        self.assertIn("fn value_", r.wgsl)
+        self.assertEqual(r.shown, 2)
+
+    def test_package_exports(self):
+        import scriptlang
+        self.assertIs(scriptlang.translate, tr.translate)
+        self.assertIn("smooth_union", scriptlang.BUILTINS)
+        self.assertEqual(scriptlang.BUILTINS["pi"], "constant")
 
 
 SCRIPTS = {
@@ -227,24 +256,39 @@ SCRIPTS = {
     "booleans": """
         a = sphere(1.2); b = cube(1);
         union(a, b, sphere(2)); intersect(a, b); subtract(a, b, cube(0.5));
-        smooth_union(a, b, 0.2); smooth_intersect(a, b, 0.2); smooth_subtract(a, b, 0.2);
+        smooth_union(0.2, a, b); smooth_intersect(0.2, a, b); smooth_subtract(0.2, a, b);
+        smooth_union(0.2, a, b, sphere(0.5)); smooth_subtract(0.1, a, b, cube(0.2));
+        shell(a, 0.05); extrude(a, 0.5); revolve(apply(translate({2, 0, 0}), a), 3);
+        revolve(apply(translate({2, 0, 0}), a), 7); capsule({0, 0, 0}, {1, 1, 1}, 0.2);
+        helix(apply(translate({1, 0, 0}), sphere(0.2)), 0.5, 2);
+        helix_infinite(apply(translate({1, 0, 0}), sphere(0.2)), -0.5);
         invert(a); expand(b, 0.1); expand(b, -0.1);
     """,
     "transforms": """
         > set unit angle deg;
         t = transform(rotate({45, 10, 0}), scale({1, 2, 0.5}), translate({1, -1, 2}));
         apply(t, cube(1)); apply(scale(-1), sphere(1));
+        apply(transform(twist(10), mirror({1, 0, 0}), repeat({3, 3, 3})), cube(0.4));
+        apply(revolve_full(), apply(translate({2, 0, 0}), sphere(0.5)));
+        apply(extrude_infinite(), sphere(1)); apply(reflect({1, 1, 0}), cube(1));
+        p = apply(transform(twist(5), rotate({0, 0, 30})), {1, 0, 0});
+        apply(translate(p), sphere(0.1));
+    """,
+    "runtime": """
+        a = sphere(1); d = sample(a, {2, 0, 0}); n = normal(a, {0, 0, 2});
+        apply(transform(translate(n * d), rotate({d, 0, 0}), scale(1 + abs(d)), twist(d)), cube(0.5));
+        apply(twist(d), {1, 2, 3}); x = max(d, 1, 2) + atan2(d, 1);
     """,
     "units": "> set unit length mm; > set unit angle deg; apply(rotate({0, 90, 0}), cylinder(5, 20));",
     "empty": "",
     "numbers only": "x = 5;",
     "tiny numbers": "> set unit length mil; sphere(0.001);",
     "deep nesting": "a = sphere(1);" + "".join(
-        f"a = smooth_union(a, apply(translate({{{i}, 0, 0}}), sphere(1)), 0.3);" for i in range(20)),
+        f"a = smooth_union(0.3, a, apply(translate({{{i}, 0, 0}}), sphere(1)));" for i in range(20)),
 }
 
 
-@unittest.skipIf(gpu.device() is None, "no GPU adapter")
+@gpu.needs_gpu
 class WgslTests(unittest.TestCase):
     """The output has to compile as a full viewport shader."""
 
@@ -253,6 +297,12 @@ class WgslTests(unittest.TestCase):
         for name, src in SCRIPTS.items():
             with self.subTest(name=name):
                 gpu.compile_wgsl(build_shader(run(src).wgsl))
+
+    def test_examples_compile(self):
+        from viewport.shaders import build_shader
+        for path in sorted(EXAMPLES.glob("*.csg")):
+            with self.subTest(example=path.name):
+                gpu.compile_wgsl(build_shader(run(path.read_text(encoding="utf-8")).wgsl))
 
     def test_deep_nesting_doesnt_blow_up(self):
         # each solid is its own function so reuse doesn't duplicate code
