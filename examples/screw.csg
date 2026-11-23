@@ -3,8 +3,14 @@
 > set unit angle deg;
 
 # Create thread profile
-a = plane({1,0,sqrt(3)},0);
-e = plane({1,0,-sqrt(3)},0);
+thread_angle = 30;
+
+a = plane(
+	{sin(thread_angle),0,cos(thread_angle)}
+	,0);
+e = plane(
+	{sin(thread_angle),0,-cos(thread_angle)}
+	,0);
 
 body = smooth_intersect(0.2,a,e);
 
