@@ -1,0 +1,12 @@
+> set unit angle deg;
+
+a = cube(1);
+a = apply(transform(
+	rotate({0,45,acos(1/sqrt(3))}),
+	rotate({0,0,0}),
+	translate({2,0,0})
+	)
+	,a);
+
+a = expand(a,0.1);
+a = revolve(a,180);
