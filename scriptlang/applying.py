@@ -41,11 +41,21 @@ class Applying:
                     lines.append(f"d = d * {wgsl_float(s.kmin)};")
             elif s.op.post:
                 lines += self.warp_lines(j, s, s.op.post)
-        lines.append("return d;")
 
         bounds = x.bounds
         for s in segs:
             bounds = self.map_bounds(s, bounds)
+
+        # Warp corrections keep d safe by shrinking it, and far from the part
+        # (twist: by ~1 + rate * radius) it flattens out, so octree culling and
+        # raymarching can't skip empty space. The solid lies inside its bounding
+        # sphere, so the sphere's distance is also a lower bound; the max of the
+        # two keeps the sign and restores real distances far away.
+        if bounds is not None and any(isinstance(s, Warp) for s in segs):
+            c, r = bounds
+            r *= 1.0 + 1e-5             # tight bounds touch the part; stay clear of f32 rounding
+            lines.append(f"d = max(d, length(p - {wgsl_vec(c)}) - {wgsl_float(r)});")
+        lines.append("return d;")
         return self.new_solid(lines, bounds, [x])
 
     def map_bounds(self, s, b):

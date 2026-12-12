@@ -136,6 +136,10 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     make_mesh_settings(None, "mm", **kwargs)
 
+    def test_strict_passes_through(self):
+        self.assertFalse(make_mesh_settings(None, "mm", voxel=1).strict)
+        self.assertTrue(make_mesh_settings(None, "mm", voxel=1, strict=True).strict)
+
     def test_describe(self):
         text = describe(make_mesh_settings(None, "mm", voxel=0.1), "mm")
         self.assertIn("voxel 0.1 mm", text)

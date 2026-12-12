@@ -24,11 +24,15 @@ DETAIL_PRESETS = {
 @dataclass
 class MeshSettings:
     """What to mesh. Everything in meters."""
-    voxel_size: float                           # voxel edge, used exactly
+    voxel_size: float                           # finest voxel edge; the limits can coarsen it
     root_center: tuple = (0.0, 0.0, 0.0)
     root_half_size: float = DEFAULT_ROOT_HALF_SIZE   # grown to a power-of-two voxel count
     margin: float = 1.1                         # widen octree culling for inexact SDFs
-    max_bricks: int = 2_000_000                 # each brick is 8^3 voxels
+    # Limits. Each one coarsens the voxels (2x per level) until the mesh fits;
+    # with strict=True they raise MeshError instead. mesh.info says what limited it.
+    max_bricks: int = 2_000_000                 # GPU work and memory; a brick is 8^3 voxels
+    max_triangles: int = 10_000_000             # CPU memory: roughly 250 bytes each while welding
+    strict: bool = False
     normals: bool = True                        # smooth normals from the SDF gradient
 
     def depth(self) -> int:
@@ -84,7 +88,8 @@ REGIONS = ("1km", "fit", "custom")
 
 def make_mesh_settings(bounds, unit, *, voxel=None, detail=None, region="1km",
                        center=(0.0, 0.0, 0.0), half_size=None, normals=True,
-                       max_bricks=2_000_000) -> MeshSettings:
+                       max_bricks=2_000_000, max_triangles=10_000_000,
+                       strict=False) -> MeshSettings:
     """MeshSettings from user-facing choices. Raises ValueError with a readable message.
 
     bounds      the script's Result.bounds (meters) or None
@@ -118,7 +123,8 @@ def make_mesh_settings(bounds, unit, *, voxel=None, detail=None, region="1km",
             raise ValueError("the shown solids have no known bounds, so a detail preset "
                              "can't pick a voxel size; give the voxel size instead")
     settings = MeshSettings(voxel_size=voxel_m, root_center=root_center, root_half_size=half,
-                            normals=normals, max_bricks=int(max_bricks))
+                            normals=normals, max_bricks=int(max_bricks),
+                            max_triangles=int(max_triangles), strict=bool(strict))
     settings.check()
     return settings
 

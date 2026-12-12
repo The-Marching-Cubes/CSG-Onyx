@@ -81,10 +81,18 @@ class MesherTests(unittest.TestCase):
         np.testing.assert_allclose(m.vertices[:, 2], 0.0, atol=1e-7)
         self.assertGreater(m.boundary_edge_count(), 0)
 
-    def test_unbounded_hits_the_budget(self):
+    def test_brick_limit_coarsens(self):
+        # an infinite plane in the 1 km region: the depth stops where the bricks fit
+        m = mesh("plane({0, 0, 1}, 0);", voxel_size=1e-3, normals=False, max_bricks=50_000)
+        self.assertIn("brick limit", m.info["limited_by"])
+        self.assertGreater(m.info["voxel"], 1e-3)
+        self.assertLessEqual(m.info["bricks"], 50_000)
+        np.testing.assert_allclose(m.vertices[:, 2], 0.0, atol=1e-6)
+
+    def test_brick_limit_strict(self):
         from meshing import MeshError
         with self.assertRaisesRegex(MeshError, "too much surface"):
-            mesh("plane({0, 0, 1}, 0);", voxel_size=1e-3, max_bricks=50_000)
+            mesh("plane({0, 0, 1}, 0);", voxel_size=1e-3, max_bricks=50_000, strict=True)
 
     def test_nothing_shown(self):
         from meshing import MeshError
@@ -119,13 +127,90 @@ class MesherTests(unittest.TestCase):
         np.testing.assert_allclose(order(m), order(ref))
         self.assertEqual(m.boundary_edge_count(), 0)
 
+    def test_twist_in_huge_region(self):
+        # twist's safety correction flattens the field far from the Z axis; without
+        # the bounding-sphere clamp every octree cell survived and the export failed
+        m = mesh("> set unit length mm; > set unit angle deg; apply(twist(30), box({3, 3, 10}));",
+                 voxel_size=4e-4, normals=False, max_bricks=20_000)
+        self.assertLess(m.info["bricks"], 2_000)
+        self.assertEqual(m.boundary_edge_count(), 0)
+
+    def test_bounds_clamp_keeps_geometry(self):
+        import re
+        clamp = re.compile(r"\n\s*d = max\(d, length\(p - vec3f\([^;]*;")
+        from meshing import MeshSettings, mesh_sdf
+        for src in ["> set unit length mm; > set unit angle deg; "
+                    "apply(transform(translate({4, 1, 0}), twist(45), rotate({20, 0, 10})), cube(3));",
+                    "> set unit length mm; apply(mirror({1, 0, 0}), "
+                    "apply(translate({3, 0, 0}), sphere(2)));"]:
+            with self.subTest(src=src):
+                r = translate(src)
+                c, rad = r.bounds
+                s = MeshSettings(voxel_size=2e-4, normals=False, root_center=c,
+                                 root_half_size=1.2 * rad)
+                clamped = mesh_sdf(r.wgsl, s)
+                plain = mesh_sdf(clamp.sub("", r.wgsl), s)
+                self.assertAlmostEqual(clamped.volume() / plain.volume(), 1.0, places=6)
+
+    def test_weak_field_is_explained(self):
+        # invert(invert(...)) hides the bounds, so nothing clamps the twist
+        from meshing import MeshError
+        with self.assertRaisesRegex(MeshError, "too weak to skip empty space"):
+            mesh("> set unit length mm; > set unit angle deg; "
+                 "apply(twist(30), invert(invert(box({3, 3, 10}))));",
+                 voxel_size=4e-4, max_bricks=50_000)
+
     def test_examples_are_closed(self):
+        from meshing import MeshSettings, mesh_sdf, unit_scale
         for path in sorted(EXAMPLES.glob("*.csg")):
             with self.subTest(example=path.name):
-                m = mesh(path.read_text(encoding="utf-8"), voxel_size=4e-4, normals=False)
+                result = translate(path.read_text(encoding="utf-8"))
+                m = mesh_sdf(result.wgsl, example_settings(result))
                 self.assertGreater(len(m.faces), 1000)
                 self.assertEqual(m.boundary_edge_count(), 0)
                 self.assertGreater(m.volume(), 0)
+
+    def test_example_settings_follow_the_model_size(self):
+        # the same part in mm and in m gets the same number of voxels across it
+        small = translate("> set unit length mm; sphere(10);")
+        big = translate("sphere(10);")
+        ratio = example_settings(big).voxel_size / example_settings(small).voxel_size
+        self.assertAlmostEqual(ratio, 1000)
+
+    def test_triangle_limit_coarsens(self):
+        m = mesh("> set unit length mm; sphere(10);", voxel_size=1e-4, normals=False,
+                 max_triangles=20_000)
+        self.assertEqual(m.info["limited_by"], ("triangle limit",))
+        self.assertLessEqual(len(m.faces), 20_000)
+        self.assertGreater(len(m.faces), 20_000 / 16)        # at most ~2 levels too coarse
+        ratio = m.info["voxel"] / 1e-4                     # coarsened by whole levels
+        self.assertGreaterEqual(ratio, 2)
+        self.assertEqual(ratio, 2 ** round(math.log2(ratio)))
+        self.assertEqual(m.boundary_edge_count(), 0)
+        r = np.linalg.norm(m.vertices, axis=1)
+        self.assertLess(np.abs(r - 0.01).max(), m.info["voxel"] / 4)
+
+    def test_triangle_limit_strict(self):
+        from meshing import MeshError
+        with self.assertRaisesRegex(MeshError, "million triangles"):
+            mesh("> set unit length mm; sphere(10);", voxel_size=2e-4, max_triangles=5_000,
+                 strict=True)
+
+    def test_no_limit_hit(self):
+        m = mesh("> set unit length mm; sphere(10);", voxel_size=5e-4, normals=False)
+        self.assertEqual(m.info["limited_by"], ())
+        self.assertEqual(m.info["voxel"], m.info["requested_voxel"])
+
+
+def example_settings(result):
+    """Voxels sized to the model, so examples can use any length unit: about 100
+    voxels across the bounds, or 0.4 of the script's length unit if unknown."""
+    from meshing import MeshSettings, root_for_bounds, unit_scale
+    if result.bounds is not None:
+        center, half = root_for_bounds(result.bounds)
+        return MeshSettings(voxel_size=2 * result.bounds[1] / 100, root_center=center,
+                            root_half_size=half, normals=False)
+    return MeshSettings(voxel_size=0.4 * unit_scale(result.length_unit), normals=False)
 
 
 @gpu.needs_gpu

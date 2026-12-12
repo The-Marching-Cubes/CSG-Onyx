@@ -244,6 +244,12 @@ class ResultTests(unittest.TestCase):
         self.assertIn("fn value_", r.wgsl)
         self.assertEqual(r.shown, 2)
 
+    def test_warped_solids_are_clamped_by_their_bounds(self):
+        clamp = "d = max(d, length(p - "
+        self.assertIn(clamp, run("apply(twist(1), cube(1));").wgsl)
+        self.assertNotIn(clamp, run("apply(rotate({1, 2, 3}), cube(1));").wgsl)   # affine
+        self.assertNotIn(clamp, run("apply(twist(1), plane({0, 0, 1}, 0));").wgsl)  # no bounds
+
     def test_package_exports(self):
         import scriptlang
         self.assertIs(scriptlang.translate, tr.translate)

@@ -126,7 +126,13 @@ class MainWindow(QMainWindow):
         if checkable:
             action.setCheckable(True)
             action.setChecked(checked)
-        action.triggered.connect(slot)
+        # Always call through a lambda: PySide6 can pick the no-argument overload
+        # of a signal for built-in slots (QWidget.setVisible got nothing), and an
+        # optional parameter must not receive triggered()'s "checked" by accident.
+        if checkable:
+            action.toggled.connect(lambda on: slot(on))
+        else:
+            action.triggered.connect(lambda _checked=False: slot())
         menu.addAction(action)
         return action
 

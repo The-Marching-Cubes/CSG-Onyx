@@ -78,11 +78,64 @@ class ExportDialogTests(unittest.TestCase):
         self.assertEqual(again.region.currentData(), "custom")
         self.assertAlmostEqual(again.half.value(), 25)
 
+    def test_reduce_checkbox_sets_strict(self):
+        d = self.Dialog(translate("sphere(1);"))
+        self.assertFalse(d.mesh_settings().strict)
+        d.reduce.setChecked(False)
+        self.assertTrue(d.mesh_settings().strict)
+        self.assertFalse(d.remembered()["reduce"])
+
     def test_stl_has_no_normals(self):
         d = self.Dialog(translate("sphere(1);"))
         d.format.setCurrentIndex(d.format.findData(".stl"))
         self.assertFalse(d.normals.isEnabled())
         self.assertFalse(d.export_settings().normals)
+
+
+@gpu.needs_qt
+@gpu.needs_gpu
+class MenuTests(unittest.TestCase):
+    def setUp(self):
+        self.app = app()
+        from frontend.window import MainWindow
+        self.w = MainWindow()
+        self.w.show()
+        self.app.processEvents()
+        self.actions = {a.text(): a for menu_action in self.w.menuBar().actions()
+                        for a in menu_action.menu().actions()}
+
+    def tearDown(self):
+        self.w.close()
+
+    def toggle(self, name):
+        action = self.actions[name]
+        action.trigger()            # what a menu click does
+        self.app.processEvents()
+        return action.isChecked()
+
+    def test_output_panel(self):
+        self.assertFalse(self.toggle("Toggle Output Panel"))
+        self.assertFalse(self.w.output.isVisible())
+        self.assertTrue(self.toggle("Toggle Output Panel"))
+        self.assertTrue(self.w.output.isVisible())
+
+    def test_grid(self):
+        self.assertFalse(self.toggle("Show Grid and Axes"))
+        self.assertFalse(self.w.viewport.show_grid)
+        self.assertTrue(self.toggle("Show Grid and Axes"))
+        self.assertTrue(self.w.viewport.show_grid)
+
+    def test_auto_run(self):
+        self.assertFalse(self.toggle("Auto Run While Typing"))
+        self.assertFalse(self.w.auto_run)
+        self.assertTrue(self.toggle("Auto Run While Typing"))
+        self.assertTrue(self.w.auto_run)
+
+    def test_plain_actions_take_no_arguments(self):
+        for name in ("Reset View", "Run", "Undo", "Redo"):
+            with self.subTest(action=name):
+                self.actions[name].trigger()
+                self.app.processEvents()
 
 
 @gpu.needs_qt

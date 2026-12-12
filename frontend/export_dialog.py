@@ -124,11 +124,23 @@ class ExportDialog(QDialog):
         self.max_bricks.setValue(prev.get("max_bricks_k", 2000))
         self.max_bricks.setToolTip("Stop if the surface needs more bricks (8x8x8 voxels) "
                                    "than this. Mostly matters for unbounded solids.")
+        self.max_triangles = QDoubleSpinBox()
+        self.max_triangles.setRange(0.01, 1000)
+        self.max_triangles.setDecimals(2)
+        self.max_triangles.setSuffix(" M")
+        self.max_triangles.setValue(prev.get("max_triangles_m", 10.0))
+        self.max_triangles.setToolTip("Stop if the mesh would have more triangles than this. "
+                                      "Welding needs roughly 250 bytes of memory per triangle.")
+        self.reduce = QCheckBox("Use bigger voxels if a limit is reached")
+        self.reduce.setChecked(prev.get("reduce", True))
+        self.reduce.setToolTip("Off: stop with an error instead.")
         opt_box = QGroupBox("Options")
         oform = QFormLayout(opt_box)
         oform.addRow(self.normals)
         oform.addRow(self.y_up)
         oform.addRow("Brick limit", self.max_bricks)
+        oform.addRow("Triangle limit", self.max_triangles)
+        oform.addRow(self.reduce)
 
         # -- summary + buttons
         self.summary = QLabel()
@@ -179,6 +191,8 @@ class ExportDialog(QDialog):
             half_size=self.half.value(),
             normals=self.normals.isChecked() and self.extension() == ".obj",
             max_bricks=self.max_bricks.value() * 1000,
+            max_triangles=int(self.max_triangles.value() * 1e6),
+            strict=not self.reduce.isChecked(),
         )
 
     def extension(self):
@@ -203,7 +217,9 @@ class ExportDialog(QDialog):
                     voxel_m=self.voxel.value() * s, voxel_chosen=c["voxel"] is not None,
                     region=c["region"], center_m=tuple(x * s for x in c["center"]),
                     half_m=c["half_size"] * s, normals=self.normals.isChecked(),
-                    y_up=self.y_up.isChecked(), max_bricks_k=self.max_bricks.value())
+                    y_up=self.y_up.isChecked(), max_bricks_k=self.max_bricks.value(),
+                    max_triangles_m=self.max_triangles.value(),
+                    reduce=self.reduce.isChecked())
 
     def refresh(self):
         self.custom.setVisible(self.region.currentData() == "custom")
@@ -339,6 +355,9 @@ class ExportController:
         msg = (f"Exported {Path(path).name}: {len(mesh.faces):,} triangles, "
                f"voxel {info['voxel'] / unit_scale(export.unit):.4g} {export.unit}, "
                f"{info['seconds']:.1f} s")
+        if info.get("limited_by"):
+            msg += (f" (detail reduced by the {' and '.join(info['limited_by'])}: asked for "
+                    f"{info['requested_voxel'] / unit_scale(export.unit):.4g} {export.unit})")
         self.window.statusBar().showMessage(msg)
         self.window.log(msg)
         if info.get("touches_region_boundary"):

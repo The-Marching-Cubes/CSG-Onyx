@@ -37,6 +37,10 @@ def main(argv=None):
     ap.add_argument("--no-normals", action="store_true", help="skip smooth vertex normals")
     ap.add_argument("--max-bricks", type=int, default=2_000_000,
                     help="stop if the surface needs more 8x8x8-voxel bricks than this")
+    ap.add_argument("--max-triangles", type=int, default=10_000_000,
+                    help="stop if the mesh would have more triangles than this")
+    ap.add_argument("--strict", action="store_true",
+                    help="fail when a limit is hit, instead of using bigger voxels")
     ap.add_argument("--quiet", action="store_true", help="no progress output")
     args = ap.parse_args(argv)
 
@@ -52,7 +56,8 @@ def main(argv=None):
         settings = make_mesh_settings(
             result.bounds, unit, voxel=args.voxel, detail=args.detail, region=region,
             center=args.center, half_size=half, normals=not args.no_normals,
-            max_bricks=args.max_bricks)
+            max_bricks=args.max_bricks, max_triangles=args.max_triangles,
+            strict=args.strict)
         export = ExportSettings(unit=unit, up_axis="Y" if args.y_up else "Z",
                                 normals=not args.no_normals)
 
@@ -71,6 +76,10 @@ def main(argv=None):
     print(f"\nwrote {args.output}: {len(mesh.vertices):,} vertices, {len(mesh.faces):,} "
           f"triangles, voxel {info['voxel'] / unit_scale(unit):.4g} {unit}, octree depth "
           f"{info['depth']}, {info['seconds']:.2f} s", file=sys.stderr)
+    if info.get("limited_by"):
+        print(f"note: detail reduced by the {' and '.join(info['limited_by'])}: voxel "
+              f"{info['voxel'] / unit_scale(unit):.4g} {unit} instead of "
+              f"{info['requested_voxel'] / unit_scale(unit):.4g} {unit}", file=sys.stderr)
     if info.get("touches_region_boundary"):
         print("note: the surface reaches the edge of the export region, so the mesh is "
               "open there", file=sys.stderr)

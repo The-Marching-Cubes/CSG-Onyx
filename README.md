@@ -41,8 +41,12 @@ Meshing runs on the GPU. A compute shader walks an octree down from the region's
 and drops every cell the SDF proves empty, so the huge default region only costs a few extra
 levels. Marching Cubes then runs on the remaining 8x8x8-voxel bricks, and shared edge
 vertices are welded on the CPU into a closed, outward-wound mesh. Unbounded solids (plane,
-repeat, ...) are cut open at the region's edge. If they need too much surface, the export
-stops with a message instead of filling memory.
+repeat, ...) are cut open at the region's edge.
+
+Two limits keep an export within GPU and CPU memory: bricks (default 2 million) and
+triangles (default 10 million). When either is reached, the mesher uses voxels 2, 4, 8...
+times bigger until the mesh fits, and says so. Turn that off (dialog checkbox or
+`--strict`) to get an error instead.
 
 From the command line:
 
